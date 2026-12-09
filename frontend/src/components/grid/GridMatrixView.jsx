@@ -1,72 +1,122 @@
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useCallback } from "react";
 import {
-  Table2,
   Search,
-  Download,
   CheckCircle2,
   AlertCircle,
-  MinusCircle,
-  Layers,
   Loader2,
   Zap,
-  Key,
-  FileDown,
-  FileText,
-  Clock,
-  Database,
-  ArrowUpDown,
-  ArrowUp,
-  ArrowDown,
-  ExternalLink,
-  DollarSign,
+  ChevronDown,
+  FolderKanban,
   Calendar,
-  TrendingDown,
-  ShieldAlert,
-  ShieldCheck,
-  RotateCcw,
-  HelpCircle,
+  X,
 } from "lucide-react";
 import AuditProgressModal from "../modals/AuditProgressModal.jsx";
+import ItemDetailDrawer from "./ItemDetailDrawer.jsx";
 import { buildCompletedAuditSteps } from "../../utils/evidenceAdapter.js";
 import { computeTimeDelta, getDefaultMscKeyword } from "../inspector/utils/keywordHelpers.js";
+import { useToast } from "../ui/Toast.jsx";
 
-export default function GridMatrixView({ onSelectInspectorItem, onNavigateToReducedAudit }) {
-  const [groupByPycvt, setGroupByPycvt] = useState(false);
-  const [collapsedGroups, setCollapsedGroups] = useState(new Set());
-  const [items, setItems] = useState([]);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [viewMode, setViewMode] = useState(() => {
-    try {
-      return localStorage.getItem("preferred_grid_view_mode") || "savings";
-    } catch {
-      return "savings";
+const EVIDENCE_PILLARS = [
+  { key: "has_quotes", label: "BG", title: "Cơ sở 1: Báo giá gốc (PDF)" },
+  { key: "has_erp", label: "ERP", title: "Cơ sở 2: Lịch sử ERP Vĩnh Tân 4" },
+  { key: "has_imis", label: "IMIS", title: "Cơ sở 3: Dữ liệu EVN IMIS" },
+  { key: "has_msc", label: "MSC", title: "Cơ sở 4: Mua sắm công e-GP" },
+  { key: "has_ecom", label: "TMĐT", title: "Cơ sở 5: Tham khảo TMĐT / Web" },
+];
+
+function fmt(val) {
+  if (!val && val !== 0) return "—";
+  return Math.round(Number(val)).toLocaleString("vi-VN");
+}
+
+function fmtVnd(val) {
+  if (!val && val !== 0) return "—";
+  return `${Math.round(Number(val)).toLocaleString("vi-VN")} ₫`;
+}
+
+function extractDefaultKeyword(it) {
+  if (it.search_keyword) return it.search_keyword;
+  const raw = (it.part_no || "") + " " + (it.ten_vt || "");
+  const match = raw.match(/(?:Partno|Part\s*No|Model|Mã)[\s:]*([A-Za-z0-9\-_]{3,20})/i);
+  if (match && match[1]) return match[1].trim();
+  const match2 = raw.match(/\b[A-Z0-9]{3,10}(?:[\-_/]\s*[A-Z0-9]{2,10})+\b/);
+  if (match2) return match2[0].trim();
+  const clean = (it.ten_vt || "").replace(/[\-:;]/g, " ").trim();
+  const words = clean.split(/\s+/);
+  return words.slice(0, 4).join(" ") || (it.ten_vt || "").slice(0, 30);
+}
+
+function computeStatsFromList(list) {
+  let total_trinh = 0;
+  let total_thong_nhat = 0;
+  let total_giam_tru = 0;
+
+  list.forEach((it) => {
+    const sl = parseFloat(it.so_luong) || 1;
+    const dgTrinh = parseFloat(it.don_gia_trinh) || 0;
+    const ttTrinh = parseFloat(it.thanh_tien_trinh) || sl * dgTrinh || 0;
+    total_trinh += ttTrinh;
+
+    const dgTN = parseFloat(it.don_gia_thong_nhat) || 0;
+    const hasTN = dgTN > 0;
+    const ttTN = hasTN ? parseFloat(it.thanh_tien_thong_nhat) || sl * dgTN : ttTrinh;
+    total_thong_nhat += ttTN;
+
+    if (hasTN && dgTrinh > dgTN) {
+      total_giam_tru += (dgTrinh - dgTN) * sl;
     }
   });
-  const [savingsFilter, setSavingsFilter] = useState("ALL"); // 'ALL' | 'OVER_12M' | 'TOP_SAVINGS'
 
-  useEffect(() => {
-    try {
-      localStorage.setItem("preferred_grid_view_mode", viewMode);
-    } catch (e) {
-      console.warn("Could not save viewMode to localStorage:", e);
+  return {
+    total_items: list.length,
+    total_trinh,
+    total_thong_nhat,
+    total_giam_tru,
+  };
+}
+
+function extractEvidenceDateDelta(it) {
+  const danhGia = it.danh_gia_ttd || "";
+  let rawDate = it.ngay_ky_hd || it.ngay_bao_gia || it.ngayChungTu || it.ngay_hd || "";
+  if (!rawDate) {
+    const dateMatch = danhGia.match(/(?:ngày|ký ngày|vào ngày)\s*(\d{1,2}[\/\.\-]\d{1,2}[\/\.\-]\d{4})/i);
+    if (dateMatch) {
+      rawDate = dateMatch[1];
+    } else {
+      const yearMatch = danhGia.match(/(?:năm\s*|\/)(\d{4})/i);
+      if (yearMatch && parseInt(yearMatch[1], 10) >= 2015 && parseInt(yearMatch[1], 10) <= 2026) {
+        rawDate = `01/01/${yearMatch[1]}`;
+      }
     }
-  }, [viewMode]);
+  }
+  return computeTimeDelta(rawDate);
+}
+
+export default function GridMatrixView({ onSelectInspectorItem, onDataChanged }) {
+  const toast = useToast();
+
+  const [items, setItems] = useState([]);
   const [stats, setStats] = useState({
     total_items: 0,
     total_trinh: 0,
     total_thong_nhat: 0,
+    total_giam_tru: 0,
   });
-  const [quoteMatches, setQuoteMatches] = useState({});
-  const [loadingQuotes, setLoadingQuotes] = useState(false);
   const [evidenceStatus, setEvidenceStatus] = useState({});
-  const [filterSaved, setFilterSaved] = useState("ALL"); // 'ALL' | 'SAVED' | 'UNSAVED'
-
-  // Sắp xếp theo đơn giá/thành tiền/STT/tiết kiệm (tăng dần/giảm dần)
-  const [sortField, setSortField] = useState(null); // 'stt' | 'dg_trinh' | 'tt_trinh' | 'dg_thong_nhat' | 'tt_thong_nhat' | 'lowest_price' | 'gia_tri_giam'
-  const [sortOrder, setSortOrder] = useState("asc"); // 'asc' | 'desc'
-
-  // States cho 1-click 5 cơ sở & keyword management
   const [itemKeywords, setItemKeywords] = useState({});
+
+  // Bộ lọc & sắp xếp thống nhất
+  const [searchQuery, setSearchQuery] = useState("");
+  const [filterTab, setFilterTab] = useState("all"); // 'all' | 'savings' | 'saved' | 'unsaved'
+  const [onlyOver12M, setOnlyOver12M] = useState(false);
+  const [groupByPycvt, setGroupByPycvt] = useState(false);
+  const [collapsedGroups, setCollapsedGroups] = useState(new Set());
+  const [sortBy, setSortBy] = useState("stt"); // 'stt' | 'diffDesc' | 'dgTrinhDesc' | 'dgTrinhAsc' | 'totalDesc'
+
+  // Ngăn kéo chi tiết trượt bên phải (Drawer)
+  const [activeDrawerItemId, setActiveDrawerItemId] = useState(null);
+
+  // Tiến trình quét 5 cơ sở
   const [runningItemIds, setRunningItemIds] = useState(new Set());
   const [runningAllPillars, setRunningAllPillars] = useState(false);
   const [batchProgress, setBatchProgress] = useState({
@@ -83,54 +133,38 @@ export default function GridMatrixView({ onSelectInspectorItem, onNavigateToRedu
     total_savings: 0,
   });
 
-  // State cho AuditProgressModal (Minh bạch hóa 5 cơ sở)
+  // Modal Báo cáo minh bạch 5 cơ sở
   const [auditModal, setAuditModal] = useState({
     isOpen: false,
     item: null,
     keyword: "",
-    erpKeyword: "", // <-- Bổ sung thêm trường này
-    status: "running", // 'running' | 'completed' | 'error'
+    erpKeyword: "",
+    status: "running",
     activeStep: 1,
     auditData: null,
+    isFromCache: false,
   });
 
-  const fetchGridData = async (forceRescan = false) => {
+  const fetchEvidenceStatus = useCallback(async () => {
     try {
-      // 1. Luôn load dữ liệu hồ sơ chính từ JSON (siêu nhanh)
+      const res = await fetch("/api/evidence/all-status");
+      if (res.ok) {
+        const data = await res.json();
+        // API trả về { success, status_map, total_items }
+        setEvidenceStatus(data?.status_map || data || {});
+      }
+    } catch (e) {
+      console.error("Lỗi fetch evidence status:", e);
+    }
+  }, []);
+
+  const fetchGridData = useCallback(async () => {
+    try {
       const res = await fetch("/api/dossier");
       const data = await res.json();
       const list = data.items || [];
       setItems(list);
-
-      let total_trinh = 0;
-      let total_thong_nhat = 0;
-      let total_giam_tru = 0;
-
-      list.forEach((it) => {
-        const sl = parseFloat(it.so_luong) || 1;
-        const dgTrinh = parseFloat(it.don_gia_trinh) || 0;
-        const ttTrinh =
-          parseFloat(it.thanh_tien_trinh) || sl * dgTrinh || 0;
-        total_trinh += ttTrinh;
-
-        const dgTN = parseFloat(it.don_gia_thong_nhat) || 0;
-        const hasTN = dgTN > 0;
-        const ttTN = hasTN
-          ? parseFloat(it.thanh_tien_thong_nhat) || sl * dgTN
-          : ttTrinh; // Mục chưa duyệt tạm giữ nguyên giá trình (tiết kiệm = 0)
-        total_thong_nhat += ttTN;
-
-        if (hasTN && dgTrinh > dgTN) {
-          total_giam_tru += (dgTrinh - dgTN) * sl;
-        }
-      });
-
-      setStats({
-        total_items: list.length,
-        total_trinh,
-        total_thong_nhat,
-        total_giam_tru,
-      });
+      setStats(computeStatsFromList(list));
 
       const kwMap = {};
       list.forEach((it, idx) => {
@@ -138,69 +172,182 @@ export default function GridMatrixView({ onSelectInspectorItem, onNavigateToRedu
         kwMap[idKey] = it.search_keyword || extractDefaultKeyword(it);
       });
       setItemKeywords(kwMap);
-
-      // 2. CHỈ GỌI API QUÉT PDF KHI NGƯỜI DÙNG CHỦ ĐỘNG BẤM QUÉT LẠI (forceRescan = true)
-      if (forceRescan) {
-        await fetchQuoteMatches(true);
-      } else {
-        // Nếu mở tab thông thường, tắt trạng thái loading ngay lập tức, không gọi API quét ngầm
-        setLoadingQuotes(false);
-      }
-
       fetchEvidenceStatus();
     } catch (e) {
       console.error("Lỗi fetch grid data:", e);
-      setLoadingQuotes(false);
     }
-  };
-
-  const fetchEvidenceStatus = async () => {
-    try {
-      const res = await fetch("/api/evidence/all-status");
-      if (res.ok) {
-        const data = await res.json();
-        setEvidenceStatus(data || {});
-      }
-    } catch (e) {
-      console.error("Lỗi fetch evidence status:", e);
-    }
-  };
-
-  const fetchQuoteMatches = async (force = false) => {
-    setLoadingQuotes(true);
-    try {
-      const res = await fetch("/api/quotes/match-all-dossier-items", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ force_rescan: force }),
-      });
-      const data = await res.json();
-      if (data.success && data.results) {
-        setQuoteMatches(data.results);
-      }
-    } catch (e) {
-      console.error("Lỗi đọc báo giá gốc:", e);
-    } finally {
-      setLoadingQuotes(false);
-    }
-  };
+  }, [fetchEvidenceStatus]);
 
   useEffect(() => {
-    // Chỉ load dữ liệu ma trận thông thường, truyền false để KHÔNG quét lại PDF
-    fetchGridData(false);
+    fetchGridData();
+  }, [fetchGridData]);
+
+  const isItemSaved = useCallback(
+    (it, origIdx) => {
+      const itemId = it.id || origIdx + 1;
+      const st = evidenceStatus[String(itemId)];
+      return Boolean(st?.has_syn || (it.danh_gia_ttd && it.danh_gia_ttd.trim().length > 0));
+    },
+    [evidenceStatus],
+  );
+
+  const hasItemSavings = useCallback((it) => {
+    const dgT = parseFloat(it.don_gia_trinh) || 0;
+    const dgTN = parseFloat(it.don_gia_thong_nhat) || 0;
+    return dgTN > 0 && dgT > dgTN;
   }, []);
-  const extractDefaultKeyword = (it) => {
-    if (it.search_keyword) return it.search_keyword;
-    const raw = (it.part_no || "") + " " + (it.ten_vt || "");
-    const match = raw.match(
-      /(?:Partno|Part\s*No|Model|Mã)[\s:]*([A-Za-z0-9\-_]{3,20})/i,
-    );
-    if (match && match[1]) return match[1].trim();
-    const match2 = raw.match(/\b[A-Z0-9]{3,10}(?:[\-_/]\s*[A-Z0-9]{2,10})+\b/);
-    if (match2) return match2[0].trim();
-    const clean = (it.ten_vt || "").replace(/[\-:;]/g, " ").trim();
-    const words = clean.split(/\s+/);
-    return words.slice(0, 4).join(" ") || (it.ten_vt || "").slice(0, 30);
+
+  // Số đếm cho KPI & Filter Tabs
+  const counts = useMemo(() => {
+    let saved = 0;
+    let savings = 0;
+    items.forEach((it, idx) => {
+      if (isItemSaved(it, idx)) saved++;
+      if (hasItemSavings(it)) savings++;
+    });
+    return {
+      all: items.length,
+      saved,
+      unsaved: items.length - saved,
+      savings,
+    };
+  }, [items, isItemSaved, hasItemSavings]);
+
+  const savedPct = counts.all > 0 ? (counts.saved / counts.all) * 100 : 0;
+
+  // Lọc & sắp xếp danh sách
+  const visibleItems = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const list = items
+      .map((it, origIdx) => ({ it, origIdx, itemId: it.id || origIdx + 1 }))
+      .filter(({ it, origIdx }) => {
+        if (filterTab === "saved" && !isItemSaved(it, origIdx)) return false;
+        if (filterTab === "unsaved" && isItemSaved(it, origIdx)) return false;
+        if (filterTab === "savings") {
+          if (!hasItemSavings(it)) return false;
+          if (onlyOver12M && !extractEvidenceDateDelta(it).isOver12Months) return false;
+        }
+        if (q) {
+          const hay = [
+            it.ten_vt,
+            it.thong_so_kt,
+            it.ma_vt,
+            it.pycvt,
+            it.part_no,
+            it.hang_sx,
+            it.co_so_thong_nhat,
+          ]
+            .filter(Boolean)
+            .join(" ")
+            .toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+    list.sort((a, b) => {
+      const slA = parseFloat(a.it.so_luong) || 1;
+      const slB = parseFloat(b.it.so_luong) || 1;
+      const dgTrinhA = parseFloat(a.it.don_gia_trinh) || 0;
+      const dgTrinhB = parseFloat(b.it.don_gia_trinh) || 0;
+      const dgTnA = parseFloat(a.it.don_gia_thong_nhat) || 0;
+      const dgTnB = parseFloat(b.it.don_gia_thong_nhat) || 0;
+
+      if (sortBy === "diffDesc") {
+        const savA = dgTnA > 0 && dgTrinhA > dgTnA ? (dgTrinhA - dgTnA) * slA : 0;
+        const savB = dgTnB > 0 && dgTrinhB > dgTnB ? (dgTrinhB - dgTnB) * slB : 0;
+        if (savB !== savA) return savB - savA;
+      } else if (sortBy === "dgTrinhDesc") {
+        if (dgTrinhB !== dgTrinhA) return dgTrinhB - dgTrinhA;
+      } else if (sortBy === "dgTrinhAsc") {
+        if (dgTrinhA !== dgTrinhB) return dgTrinhA - dgTrinhB;
+      } else if (sortBy === "totalDesc") {
+        const ttA = (dgTnA > 0 ? dgTnA : dgTrinhA) * slA;
+        const ttB = (dgTnB > 0 ? dgTnB : dgTrinhB) * slB;
+        if (ttB !== ttA) return ttB - ttA;
+      }
+      return (a.it.stt || a.origIdx + 1) - (b.it.stt || b.origIdx + 1);
+    });
+
+    return list;
+  }, [items, searchQuery, filterTab, onlyOver12M, sortBy, isItemSaved, hasItemSavings]);
+
+  const groupedVisibleItems = useMemo(() => {
+    if (!groupByPycvt) return { "Tất cả": visibleItems };
+    return visibleItems.reduce((acc, entry) => {
+      const key = (entry.it.pycvt || "").trim() || "Chưa phân loại PYCVT";
+      if (!acc[key]) acc[key] = [];
+      acc[key].push(entry);
+      return acc;
+    }, {});
+  }, [visibleItems, groupByPycvt]);
+
+  const toggleGroupCollapse = (key) => {
+    setCollapsedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  // Đồng bộ 1 item đã sửa lên server
+  const persistUpdatedItems = useCallback(
+    async (updatedItems) => {
+      setItems(updatedItems);
+      setStats(computeStatsFromList(updatedItems));
+      try {
+        const res = await fetch("/api/dossier");
+        if (res.ok) {
+          const dData = await res.json();
+          dData.items = updatedItems;
+          await fetch("/api/dossier", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(dData),
+          });
+          if (onDataChanged) onDataChanged();
+        }
+      } catch (e) {
+        console.error("Lỗi đồng bộ hồ sơ lên server:", e);
+      }
+    },
+    [onDataChanged],
+  );
+
+  const handleApplyPrice = async (item, origIdx, patch) => {
+    const itemId = item.id || origIdx + 1;
+    const sl = parseFloat(item.so_luong) || 1;
+    const dgTrinh = parseFloat(item.don_gia_trinh) || 0;
+    const newPrice = parseFloat(patch.don_gia_thong_nhat) || 0;
+    const newTT = newPrice > 0 ? sl * newPrice : sl * dgTrinh;
+    const newSaving = newPrice > 0 && dgTrinh > newPrice ? (dgTrinh - newPrice) * sl : 0;
+
+    const updatedItems = items.map((it, idx) => {
+      const thisId = it.id || idx + 1;
+      if (thisId !== itemId) return it;
+      return {
+        ...it,
+        don_gia_thong_nhat: newPrice,
+        thanh_tien_thong_nhat: newTT,
+        gia_tri_giam: newSaving,
+        co_so_thong_nhat: patch.co_so_thong_nhat ?? it.co_so_thong_nhat,
+        y_kien_tham_dinh: patch.y_kien_tham_dinh ?? it.y_kien_tham_dinh,
+        danh_gia_ttd: patch.y_kien_tham_dinh || it.danh_gia_ttd,
+      };
+    });
+
+    await persistUpdatedItems(updatedItems);
+    toast.success(`Đã cập nhật đơn giá ${fmtVnd(newPrice)} cho mục #${item.stt || origIdx + 1}`);
+  };
+
+  const handleKeepTrinhPrice = async (item, origIdx) => {
+    const dgTrinh = parseFloat(item.don_gia_trinh) || 0;
+    await handleApplyPrice(item, origIdx, {
+      don_gia_thong_nhat: dgTrinh,
+      co_so_thong_nhat: "Thẩm định: Giữ theo Đơn giá trình (Người dùng xác nhận)",
+      y_kien_tham_dinh: `Xác nhận giữ nguyên đơn giá trình ${fmtVnd(dgTrinh)}.`,
+    });
   };
 
   const handleKeywordChange = (itemId, val) => {
@@ -212,44 +359,31 @@ export default function GridMatrixView({ onSelectInspectorItem, onNavigateToRedu
     }).catch(console.error);
   };
 
-  const handleRun5Pillars = async (
-    itemId,
-    openModal = true,
-    forceRefresh = false,
-  ) => {
+  const handleExportPdf = (itemId) => {
+    window.location.href = `/api/items/${itemId}/export-pdf`;
+  };
+
+  // Quét 5 cơ sở cho 1 mục
+  const handleRun5Pillars = async (itemId, openModal = true, forceRefresh = false) => {
     const it = items.find((x) => x.id === itemId) || items[itemId - 1];
     if (!it) return;
 
-    // 1. Từ khóa chung thống nhất cho các khối khác (Báo giá, IMIS, MSC, TMĐT)
     const generalKw = itemKeywords[itemId] || extractDefaultKeyword(it);
-
-    // 2. Từ khóa riêng cho ERP: Ưu tiên mã ERP nếu hợp lệ, nếu không thì fallback về từ khóa chung
     const erpKw =
-      it?.ma_vt &&
-      it.ma_vt.trim() !== "" &&
-      !it.ma_vt.toLowerCase().includes("chưa")
+      it?.ma_vt && it.ma_vt.trim() !== "" && !it.ma_vt.toLowerCase().includes("chưa")
         ? it.ma_vt
         : generalKw;
 
-    // --- DATA GUARD (CACHE / CSDL RE-USE) ---
-    // Nếu không yêu cầu quét lại từ đầu (forceRefresh = false), kiểm tra CSDL chứng cứ đã lưu
     if (!forceRefresh) {
       try {
-        const resEvCheck = await fetch(
-          `/api/evidence/get?item_id=${itemId}&_t=${Date.now()}`
-        );
+        const resEvCheck = await fetch(`/api/evidence/get?item_id=${itemId}&_t=${Date.now()}`);
         if (resEvCheck.ok) {
           const evData = await resEvCheck.json();
           const ev = evData.evidence || {};
-          const hasExistingEvidence =
+          const hasExisting =
             evData.success &&
-            ev &&
             (ev.quotes || ev.erp || ev.imis || ev.muasamcong || ev.ecom || ev.synthesis);
-
-          if (hasExistingEvidence) {
-            console.log(
-              `[DataGuard] Item ${itemId} đã có CSDL chứng cứ, nạp trực tiếp trong 0ms.`,
-            );
+          if (hasExisting) {
             const completedAuditData = {
               item_id: itemId,
               keyword_used: generalKw,
@@ -263,7 +397,6 @@ export default function GridMatrixView({ onSelectInspectorItem, onNavigateToRedu
               steps: buildCompletedAuditSteps(ev, it),
               is_from_cache: true,
             };
-
             if (openModal) {
               setAuditModal({
                 isOpen: true,
@@ -276,25 +409,21 @@ export default function GridMatrixView({ onSelectInspectorItem, onNavigateToRedu
                 isFromCache: true,
               });
             }
-            return; // Dừng ngay lập tức, KHÔNG chạy lại 5 bước API quét mạng
+            return;
           }
         }
-      } catch (checkErr) {
-        console.warn(
-          "[DataGuard] Lỗi kiểm tra CSDL chứng cứ, tiếp tục chạy quét:",
-          checkErr,
-        );
+      } catch (err) {
+        console.warn("DataGuard check error:", err);
       }
     }
 
     setRunningItemIds((prev) => new Set(prev).add(itemId));
-
-    if (openModal && it) {
+    if (openModal) {
       setAuditModal({
         isOpen: true,
         item: it,
-        keyword: generalKw, // Từ khóa chung cho các khối
-        erpKeyword: erpKw, // Từ khóa riêng cho khối ERP
+        keyword: generalKw,
+        erpKeyword: erpKw,
         status: "running",
         activeStep: 1,
         auditData: null,
@@ -302,80 +431,56 @@ export default function GridMatrixView({ onSelectInspectorItem, onNavigateToRedu
       });
     }
 
-    // In-Memory Evidence Accumulator: Gom dữ liệu trực tiếp trong phiên quét
     const liveEv = {};
-
     try {
-      // BƯỚC 1: Khối 1 - Báo giá gốc (PDF) - Dùng từ khóa chung & Đính kèm match kết quả
       setAuditModal((prev) => ({ ...prev, activeStep: 1 }));
-      const resQuotes = await fetch(`/api/quotes/match-item`, {
+      const resQuotes = await fetch("/api/quotes/match-item", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ item_id: itemId, item: it, keyword: generalKw }),
       });
-      const quotesData = await resQuotes.json();
-      liveEv.quotes = quotesData;
-      // Gọi API lưu chứng cứ bước 1 vào server
+      liveEv.quotes = await resQuotes.json();
       await fetch(`/api/items/${itemId}/evidence/quotes`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(quotesData),
+        body: JSON.stringify(liveEv.quotes),
       });
 
-      // BƯỚC 2: Khối 2 - ERP Vĩnh Tân 4 - RIÊNG KHỐI NÀY DÙNG erpKw & LƯU CHỨNG CỨ
       setAuditModal((prev) => ({ ...prev, activeStep: 2 }));
-      const resErp = await fetch(`/api/erp/search`, {
+      const resErp = await fetch("/api/erp/search", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          keyword: erpKw,
-          item: it,
-          dg_trinh: it.don_gia_trinh,
-        }),
+        body: JSON.stringify({ keyword: erpKw, item: it, dg_trinh: it.don_gia_trinh }),
       });
-      const erpData = await resErp.json();
-      liveEv.erp = erpData;
+      liveEv.erp = await resErp.json();
       await fetch(`/api/items/${itemId}/evidence/erp`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(erpData),
+        body: JSON.stringify(liveEv.erp),
       });
 
-      // BƯỚC 3: Khối 3 - EVN IMIS - Dùng từ khóa chung & LƯU CHỨNG CỨ
       setAuditModal((prev) => ({ ...prev, activeStep: 3 }));
-      const resImis = await fetch(`/api/imis/search`, {
+      const resImis = await fetch("/api/imis/search", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          keyword: generalKw,
-          item: it,
-          dg_trinh: it.don_gia_trinh,
-        }),
+        body: JSON.stringify({ keyword: generalKw, item: it, dg_trinh: it.don_gia_trinh }),
       });
-      const imisData = await resImis.json();
-      liveEv.imis = imisData;
+      liveEv.imis = await resImis.json();
       await fetch(`/api/items/${itemId}/evidence/imis`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(imisData),
+        body: JSON.stringify(liveEv.imis),
       });
 
-      // BƯỚC 4: Khối 4 - Mua sắm công e-GP - Dùng từ khóa Hãng thông minh và lưu chứng cứ
       setAuditModal((prev) => ({ ...prev, activeStep: 4 }));
       const mscKw = getDefaultMscKeyword(it, itemKeywords[itemId]);
-      const resMsc = await fetch(`/api/msc/search`, {
+      const resMsc = await fetch("/api/msc/search", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          keyword: mscKw || generalKw,
-          item: it,
-          save_evidence: true,
-        }),
+        body: JSON.stringify({ keyword: mscKw || generalKw, item: it, save_evidence: true }),
       });
-      const mscData = await resMsc.json();
-      liveEv.muasamcong = mscData;
+      liveEv.muasamcong = await resMsc.json();
 
-      // BƯỚC 5 & 6: Khối 5 (TMĐT) & Tổng hợp AI / Chốt giá (API này tự động ghi lưu synthesis)
       setAuditModal((prev) => ({ ...prev, activeStep: 5 }));
       const resSyn = await fetch(`/api/items/${itemId}/run-ai-synthesis`, {
         method: "POST",
@@ -384,56 +489,35 @@ export default function GridMatrixView({ onSelectInspectorItem, onNavigateToRedu
       const synData = await resSyn.json();
       liveEv.synthesis = synData?.synthesis || synData;
 
-      // SAU KHI HOÀN TẤT CÁC BƯỚC: Lấy evidence từ đĩa (với cache-buster) và hòa trộn cùng liveEv
       const resEv = await fetch(`/api/evidence/get?item_id=${itemId}&_t=${Date.now()}`);
       const evData = await resEv.json();
+      await fetchGridData();
+      if (onDataChanged) onDataChanged();
 
-      if (evData.success || Object.keys(liveEv).length > 0) {
-        await fetchGridData();
-        if (typeof loadAllEvidenceStatus === "function")
-          await loadAllEvidenceStatus();
-
-        const backendEv = evData.evidence || {};
-        const ev = { ...liveEv, ...backendEv };
-        // Đảm bảo không bị đè bởi null/undefined từ backend
-        Object.keys(liveEv).forEach((k) => {
-          if (!ev[k] || (typeof ev[k] === "object" && Object.keys(ev[k]).length === 0)) {
-            ev[k] = liveEv[k];
-          }
-        });
-
-        const completedAuditData = {
-          item_id: itemId,
-          keyword_used: generalKw,
-          result: {
-            don_gia_trinh: it.don_gia_trinh,
-            don_gia_thong_nhat: it.don_gia_thong_nhat || it.don_gia_trinh,
-            thanh_tien_thong_nhat: it.thanh_tien_thong_nhat,
-            gia_tri_giam: it.gia_tri_giam || 0,
+      const ev = { ...liveEv, ...(evData.evidence || {}) };
+      if (openModal) {
+        setAuditModal((prev) => ({
+          ...prev,
+          status: "completed",
+          activeStep: 6,
+          auditData: {
+            item_id: itemId,
+            keyword_used: generalKw,
+            result: {
+              don_gia_trinh: it.don_gia_trinh,
+              don_gia_thong_nhat: it.don_gia_thong_nhat || it.don_gia_trinh,
+              thanh_tien_thong_nhat: it.thanh_tien_thong_nhat,
+              gia_tri_giam: it.gia_tri_giam || 0,
+            },
+            synthesis: ev.synthesis || {},
+            steps: buildCompletedAuditSteps(ev, it),
           },
-          synthesis: ev.synthesis || {},
-          steps: buildCompletedAuditSteps(ev, it),
-        };
-
-        if (openModal) {
-          setAuditModal((prev) => ({
-            ...prev,
-            status: "completed",
-            activeStep: 6,
-            auditData: completedAuditData,
-            item: it,
-          }));
-        }
-      } else {
-        if (openModal) {
-          setAuditModal((prev) => ({ ...prev, status: "error" }));
-        }
+          item: it,
+        }));
       }
     } catch (e) {
-      console.error("Lỗi tiến trình từng bước:", e);
-      if (openModal) {
-        setAuditModal((prev) => ({ ...prev, status: "error" }));
-      }
+      console.error("Lỗi quét 5 cơ sở:", e);
+      if (openModal) setAuditModal((prev) => ({ ...prev, status: "error" }));
     } finally {
       setRunningItemIds((prev) => {
         const next = new Set(prev);
@@ -443,6 +527,7 @@ export default function GridMatrixView({ onSelectInspectorItem, onNavigateToRedu
     }
   };
 
+  // Quét nhanh toàn bộ danh mục đa luồng
   const handleRunAll5Pillars = async () => {
     setRunningAllPillars(true);
     setBatchProgress({
@@ -472,7 +557,6 @@ export default function GridMatrixView({ onSelectInspectorItem, onNavigateToRedu
         return;
       }
 
-      // Vòng lặp polling tiến độ từ server mỗi 500ms
       const pollInterval = setInterval(async () => {
         try {
           const progRes = await fetch("/api/pipeline/progress");
@@ -493,26 +577,19 @@ export default function GridMatrixView({ onSelectInspectorItem, onNavigateToRedu
               total_savings: p.total_savings || 0,
             }));
 
-            if (p.status === "completed" || p.status === "stopped" || p.status === "error") {
+            if (["completed", "stopped", "error"].includes(p.status)) {
               clearInterval(pollInterval);
               setRunningAllPillars(false);
               await fetchGridData();
-              if (typeof loadAllEvidenceStatus === "function") {
-                await loadAllEvidenceStatus();
-              }
+              if (onDataChanged) onDataChanged();
             }
           }
         } catch (err) {
-          console.error("Lỗi kiểm tra tiến độ tra cứu nhanh:", err);
+          console.error("Lỗi polling batch:", err);
         }
       }, 500);
     } catch (e) {
-      console.error("Lỗi khởi chạy batch fast pipeline:", e);
-      setBatchProgress((prev) => ({
-        ...prev,
-        status: "error",
-        message: String(e),
-      }));
+      setBatchProgress((prev) => ({ ...prev, status: "error", message: String(e) }));
       setRunningAllPillars(false);
     }
   };
@@ -521,126 +598,44 @@ export default function GridMatrixView({ onSelectInspectorItem, onNavigateToRedu
     try {
       await fetch("/api/pipeline/stop", { method: "POST" });
     } catch (e) {
-      console.error("Lỗi gửi lệnh dừng batch:", e);
+      console.error("Lỗi dừng batch:", e);
     }
-  };
-
-  const handleExportPdf = (itemId) => {
-    window.location.href = `/api/items/${itemId}/export-pdf`;
   };
 
   const handleOpenExistingAudit = async (it) => {
     const itemId = it.id || items.indexOf(it) + 1;
-    const kw =
-      it.search_keyword || itemKeywords[itemId] || extractDefaultKeyword(it);
+    const kw = it.search_keyword || itemKeywords[itemId] || extractDefaultKeyword(it);
 
-    // Bóc tách giá quote gốc thực tế nếu đã scan
-    const itemMatch = quoteMatches[itemId] || {};
-    const qPriceInit =
-      itemMatch.lowest_price ||
-      it.lowest_quote_price ||
-      it.don_gia_nha_thau_thap_nhat ||
-      it.don_gia_trinh ||
-      0;
-    const qVendorInit =
-      itemMatch.lowest_vendor ||
-      it.lowest_quote_vendor ||
-      it.ten_nha_thau_thap_nhat ||
-      "Nhà thầu chào";
-
-    // Nhận diện cơ sở được chọn thực tế từ co_so_thong_nhat
-    const csTn = (it.co_so_thong_nhat || "").toLowerCase();
-    const isErpMatch = csTn.includes("erp") || csTn.includes("vĩnh tân 4");
-    const isImisMatch = csTn.includes("imis");
-    const isMscMatch = csTn.includes("mua sắm công") || csTn.includes("e-gp");
-    const isEcomMatch =
-      csTn.includes("tmđt") ||
-      csTn.includes("thương mại điện tử") ||
-      csTn.includes("web");
-
-    const initialSteps = [
-      {
-        name: "1. Báo Giá Gốc (PDF)",
-        detail:
-          qPriceInit > 0
-            ? `Báo giá chào thấp nhất: ${fmt(qPriceInit)} đ (${qVendorInit})`
-            : "Đã đối chiếu thư mục báo giá",
-        price: qPriceInit,
-      },
-      {
-        name: "2. ERP Vĩnh Tân 4",
-        detail: `Mã ERP: ${it.ma_vt || "Tra cứu theo tên"}${isErpMatch ? " (Cơ sở chốt giá)" : ""}`,
-        price: isErpMatch ? it.don_gia_thong_nhat || 0 : 0,
-      },
-      {
-        name: "3. EVN IMIS Toàn Ngành",
-        detail: isImisMatch
-          ? `Hợp đồng phát điện toàn ngành EVN (Cơ sở chốt giá)`
-          : `Đã rà soát CSDL EVN IMIS theo từ khóa [${it.ma_vt || kw}]: Không có kết quả mua sắm tương đương.`,
-        price: isImisMatch ? it.don_gia_thong_nhat || 0 : 0,
-      },
-      {
-        name: "4. Mua Sắm Công e-GP",
-        detail: isMscMatch
-          ? `Đấu thầu qua mạng muasamcong.mpi.gov.vn (Cơ sở chốt giá)`
-          : `Đã tra cứu Cổng Mua Sắm Công theo từ khóa [${kw}]: Chưa ghi nhận kết quả trúng thầu tương tự.`,
-        price: isMscMatch ? it.don_gia_thong_nhat || 0 : 0,
-      },
-      {
-        name: "5. TMĐT & Tham Khảo Web",
-        detail: isEcomMatch
-          ? `Tham chiếu thị trường công nghiệp (Cơ sở chốt giá)`
-          : `Đã khảo sát thị trường web theo từ khóa [${kw}]: Vật tư đặc thù, yêu cầu báo giá riêng (RFQ).`,
-        price: isEcomMatch ? it.don_gia_thong_nhat || 0 : 0,
-      },
-    ];
-
-    const auditData = {
-      item_id: itemId,
-      keyword_used: kw,
-      result: {
-        don_gia_trinh: it.don_gia_trinh,
-        don_gia_thong_nhat: it.don_gia_thong_nhat,
-        thanh_tien_thong_nhat: it.thanh_tien_thong_nhat,
-        gia_tri_giam: it.gia_tri_giam,
-        pct_giam:
-          it.don_gia_trinh > 0
-            ? ((it.don_gia_trinh -
-                (it.don_gia_thong_nhat || it.don_gia_trinh)) /
-                it.don_gia_trinh) *
-              100
-            : 0,
-        danh_gia_ttd: it.danh_gia_ttd,
-      },
-      synthesis: {
-        coverage_score: 90,
-        summary_text: it.danh_gia_ttd,
-      },
-      steps: initialSteps,
-    };
-
-    // Mở modal lập tức (phản hồi 0ms)
     setAuditModal({
       isOpen: true,
       item: it,
       keyword: kw,
+      erpKeyword: it.ma_vt || kw,
       status: "completed",
       activeStep: 6,
-      auditData: auditData,
+      auditData: {
+        item_id: itemId,
+        keyword_used: kw,
+        result: {
+          don_gia_trinh: it.don_gia_trinh,
+          don_gia_thong_nhat: it.don_gia_thong_nhat,
+          thanh_tien_thong_nhat: it.thanh_tien_thong_nhat,
+          gia_tri_giam: it.gia_tri_giam,
+        },
+        synthesis: { coverage_score: 90, summary_text: it.danh_gia_ttd },
+        steps: [],
+      },
+      isFromCache: true,
     });
 
-    // Nạp dữ liệu chứng cứ thật 100% từ Backend (/api/evidence/get) qua Adapter chuẩn hóa
     try {
       const resEv = await fetch(`/api/evidence/get?item_id=${itemId}&_t=${Date.now()}`);
       if (resEv.ok) {
         const dataEv = await resEv.json();
         if (dataEv.success && dataEv.evidence) {
           const ev = dataEv.evidence;
-          const realSteps = buildCompletedAuditSteps(ev, it);
-
           setAuditModal((prev) => {
-            if (!prev.isOpen || (prev.item?.id !== it.id && prev.item !== it))
-              return prev;
+            if (!prev.isOpen || prev.item?.id !== it.id) return prev;
             return {
               ...prev,
               erpKeyword: ev.erp?.keyword || it.ma_vt || prev.erpKeyword,
@@ -651,1584 +646,641 @@ export default function GridMatrixView({ onSelectInspectorItem, onNavigateToRedu
                   coverage_score: ev.synthesis?.coverage_score || 100,
                   summary_text: ev.synthesis?.summary_text || it.danh_gia_ttd,
                 },
-                steps: realSteps,
+                steps: buildCompletedAuditSteps(ev, it),
               },
             };
           });
         }
       }
     } catch (err) {
-      console.warn("Không thể nạp thêm chi tiết chứng cứ ngầm:", err);
+      console.warn("Lỗi nạp chi tiết chứng cứ:", err);
     }
   };
 
-  const fmt = (val) =>
-    !val && val !== 0 ? "—" : Math.round(val).toLocaleString("vi-VN");
+  // Drawer active entry + Prev/Next navigation
+  const activeDrawerEntry = useMemo(() => {
+    if (activeDrawerItemId === null) return null;
+    const idx = items.findIndex((it, i) => (it.id || i + 1) === activeDrawerItemId);
+    if (idx === -1) return null;
+    return { item: items[idx], origIdx: idx, itemId: activeDrawerItemId };
+  }, [items, activeDrawerItemId]);
 
-  const getAppraisalOpinion = (it, dgTrinh, dgTN, pctGiam) => {
-    const fullText = it.danh_gia_ttd || it.y_kien_tham_dinh || "";
+  const handleNavigateDrawer = useCallback(
+    (dir) => {
+      if (visibleItems.length === 0 || activeDrawerItemId === null) return;
+      const curPos = visibleItems.findIndex((e) => e.itemId === activeDrawerItemId);
+      if (curPos === -1) return;
+      const nextPos = (curPos + dir + visibleItems.length) % visibleItems.length;
+      setActiveDrawerItemId(visibleItems[nextPos].itemId);
+    },
+    [visibleItems, activeDrawerItemId],
+  );
 
-    // 1. Nếu có ý kiến thẩm định ngắn gọn cụ thể đã lưu
-    if (it.y_kien_tham_dinh && it.y_kien_tham_dinh.trim().length > 0) {
-      return {
-        briefText: it.y_kien_tham_dinh.trim(),
-        fullText,
-      };
-    }
-
-    // 2. Bóc tách câu kết luận / cảnh báo chính từ bản thuyết minh danh_gia_ttd
-    if (fullText && typeof fullText === "string") {
-      const matchKl = fullText.match(
-        /(?:KẾT LUẬN THẨM ĐỊNH|KẾT LUẬN)[:\s\-]+([^\n\r]+)/i,
-      );
-      if (matchKl && matchKl[1] && matchKl[1].trim().length > 10) {
-        return {
-          briefText: matchKl[1].trim().replace(/^\*+|\*+$/g, ""),
-          fullText,
-        };
-      }
-
-      const matchCb = fullText.match(
-        /(?:CẢNH BÁO BẤT THƯỜNG ĐƠN GIÁ|CẢNH BÁO)[:\s\-]+([^\n\r]+)/i,
-      );
-      if (matchCb && matchCb[1] && matchCb[1].trim().length > 10) {
-        return {
-          briefText: matchCb[1].trim().replace(/^\*+|\*+$/g, ""),
-          fullText,
-        };
-      }
-
-      const matchDx = fullText.match(
-        /(?:Đề xuất duyệt|Đề xuất|ĐỀ XUẤT)[:\s\-]+([^\n\r]+)/i,
-      );
-      if (matchDx && matchDx[1] && matchDx[1].trim().length > 10) {
-        return {
-          briefText: matchDx[1].trim().replace(/^\*+|\*+$/g, ""),
-          fullText,
-        };
-      }
-    }
-
-    // 3. Dự phòng theo mức chênh lệch đơn giá thống nhất và giá trình
-    if (dgTN > 0) {
-      const cs = it.co_so_thong_nhat ? ` (theo ${it.co_so_thong_nhat})` : "";
-      if (dgTrinh > 0 && dgTN < dgTrinh) {
-        const pct =
-          pctGiam !== null
-            ? pctGiam.toFixed(1)
-            : (((dgTrinh - dgTN) / dgTrinh) * 100).toFixed(1);
-        return {
-          briefText: `Đề xuất duyệt ${fmt(dgTN)} đ, giảm ${pct}% so với giá trình${cs}.`,
-          fullText:
-            fullText || `Đề xuất duyệt đơn giá thống nhất là ${fmt(dgTN)} đ.`,
-        };
-      } else if (dgTN === dgTrinh) {
-        return {
-          briefText: `Phù hợp mặt bằng giá thị trường. Thống nhất giữ giá trình ${fmt(dgTrinh)} đ${cs}.`,
-          fullText: fullText || `Đơn giá trình phù hợp.`,
-        };
-      } else {
-        return {
-          briefText: `Đề xuất duyệt ${fmt(dgTN)} đ${cs}.`,
-          fullText,
-        };
-      }
-    }
-
-    return {
-      briefText:
-        "Chưa có ý kiến thẩm định tổng hợp (đang thu thập chứng cứ 5 cơ sở).",
-      fullText: "Chưa có dữ liệu thẩm định.",
-    };
-  };
-
-  // Phân tích và minh bạch hóa Căn cứ Giảm giá & Thời gian mua sắm
-  const parseSavingsBasis = (it, qMatches) => {
-    const origIdx = items.indexOf(it);
-    const itemId = it.id || origIdx + 1;
-    const itemMatch = (qMatches && qMatches[itemId]) || {};
-    const coSo = it.co_so_thong_nhat || itemMatch.co_so_don_gia || it.ghi_chu_co_so_don_gia || "";
-    const danhGia = it.danh_gia_ttd || "";
-
-    // 1. Nhận diện nguồn căn cứ (Logic trực tiếp 1+1=2 từ co_so_thong_nhat)
-    const cs = coSo.toLowerCase().trim();
-    let sourceBadge = "Nguồn Tham Chiếu";
-    let sourceBadgeColor = "bg-slate-100 text-slate-800 border-slate-300";
-    let sourceIcon = "📌";
-
-    if (cs.includes("cơ sở 5") || cs.includes("tmđt") || cs.includes("web") || cs.includes("ecom") || cs.includes("thương mại điện tử")) {
-      sourceBadge = "Cơ sở 5: TMĐT / Web (DDP)";
-      sourceBadgeColor = "bg-amber-100 text-amber-900 border-amber-300";
-      sourceIcon = "🌐";
-    } else if (cs.includes("cơ sở 4") || cs.includes("mua sắm công") || cs.includes("msc") || cs.includes("e-gp")) {
-      sourceBadge = "Cơ sở 4: Mua Sắm Công";
-      sourceBadgeColor = "bg-indigo-100 text-indigo-900 border-indigo-300";
-      sourceIcon = "🏛️";
-    } else if (cs.includes("cơ sở 3") || cs.includes("imis")) {
-      sourceBadge = "Cơ sở 3: EVN IMIS";
-      sourceBadgeColor = "bg-teal-100 text-teal-900 border-teal-300";
-      sourceIcon = "⚡";
-    } else if (cs.includes("cơ sở 2") || cs.includes("erp")) {
-      sourceBadge = "Cơ sở 2: ERP Vĩnh Tân 4";
-      sourceBadgeColor = "bg-blue-100 text-blue-900 border-blue-300";
-      sourceIcon = "🏭";
-    } else if (cs.includes("cơ sở 1") || cs.includes("báo giá") || cs.includes("quotes") || (!cs && itemMatch.lowest_vendor)) {
-      sourceBadge = "Cơ sở 1: Báo Giá Gốc";
-      sourceBadgeColor = "bg-purple-100 text-purple-900 border-purple-300";
-      sourceIcon = "📑";
-    } else if (cs.includes("giữ theo") || cs.includes("đơn giá trình") || cs.includes("giữ giá")) {
-      sourceBadge = "Giữ Đơn Giá Trình";
-      sourceBadgeColor = "bg-slate-100 text-slate-700 border-slate-300";
-      sourceIcon = "🔒";
-    }
-
-    // 2. Chi tiết hợp đồng, nhà thầu, mã/tên VT trong nguồn
-    let contractDetail = "";
-    const hdMatch = danhGia.match(/(?:HĐ|hợp đồng|QĐ|quyết định)[\s:]*([^\n\r,\.\(\)]+)/i);
-    if (hdMatch && sourceBadge.includes("Cơ sở 2")) {
-      contractDetail = hdMatch[0].trim();
-    } else if (itemMatch.lowest_vendor || it.lowest_quote_vendor || it.ten_nha_thau_thap_nhat) {
-      contractDetail = `Nhà thầu: ${itemMatch.lowest_vendor || it.lowest_quote_vendor || it.ten_nha_thau_thap_nhat}`;
-    }
-
-    // 3. Thời gian mua sắm căn cứ
-    let rawDate = it.ngay_ky_hd || it.ngay_bao_gia || it.ngayChungTu || it.ngay_hd || "";
-    if (!rawDate) {
-      const dateMatch = danhGia.match(/(?:ngày|ký ngày|vào ngày)\s*(\d{1,2}[\/\.\-]\d{1,2}[\/\.\-]\d{4})/i);
-      if (dateMatch) {
-        rawDate = dateMatch[1];
-      } else {
-        const yearMatch = danhGia.match(/(?:năm\s*|\/)(\d{4})/i);
-        if (yearMatch && parseInt(yearMatch[1]) >= 2015 && parseInt(yearMatch[1]) <= 2026) {
-          rawDate = `01/01/${yearMatch[1]}`;
-        }
-      }
-    }
-
-    const timeDelta = computeTimeDelta(rawDate);
-
-    return {
-      sourceBadge,
-      sourceBadgeColor,
-      sourceIcon,
-      contractDetail,
-      rawDate,
-      timeDelta,
-      danhGia,
-      coSo
-    };
-  };
-
-  const handleKeepTrinhPrice = async (item, origIdx) => {
-    const itemId = item.id || origIdx + 1;
-    const dgTrinh = parseFloat(item.don_gia_trinh) || 0;
-    const sl = parseFloat(item.so_luong) || 1;
-    const ttTrinh = parseFloat(item.thanh_tien_trinh) || sl * dgTrinh;
-
-    const updatedItems = items.map((it, idx) => {
-      const thisId = it.id || idx + 1;
-      if (thisId === itemId) {
-        return {
-          ...it,
-          don_gia_thong_nhat: dgTrinh,
-          thanh_tien_thong_nhat: ttTrinh,
-          co_so_thong_nhat: "Thẩm định: Giữ theo Đơn giá trình (Người dùng xác nhận)",
-          danh_gia_ttd: `${it.danh_gia_ttd || ""}\n\n[USER REFINED]: Đã xác nhận giữ nguyên đơn giá trình ${fmt(dgTrinh)} đ.`
-        };
-      }
-      return it;
-    });
-
-    setItems(updatedItems);
-
-    const total_trinh = updatedItems.reduce(
-      (acc, it) => acc + (parseFloat(it.thanh_tien_trinh) || it.so_luong * it.don_gia_trinh || 0),
-      0
-    );
-    const total_thong_nhat = updatedItems.reduce(
-      (acc, it) =>
-        acc +
-        (parseFloat(it.thanh_tien_thong_nhat) || (it.so_luong || 1) * (it.don_gia_thong_nhat || 0) || 0),
-      0
-    );
-    setStats({ total_items: updatedItems.length, total_trinh, total_thong_nhat });
-
-    try {
-      const res = await fetch("/api/dossier");
-      if (res.ok) {
-        const dData = await res.json();
-        dData.items = updatedItems;
-        await fetch("/api/dossier", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(dData),
-        });
-      }
-    } catch (e) {
-      console.error("Lỗi đồng bộ giữ giá trình lên server:", e);
-    }
-  };
-
-  const isItemSaved = (it, origIdx) => {
-    const itemId = it.id || origIdx + 1;
-    const st = evidenceStatus[String(itemId)];
-    return Boolean(
-      st?.has_syn || (it.danh_gia_ttd && it.danh_gia_ttd.trim().length > 0),
-    );
-  };
-
-  const savedCount = items.filter((it, idx) => isItemSaved(it, idx)).length;
-  const savedPct = items.length > 0 ? (savedCount / items.length) * 100 : 0;
-
-  const filteredItems = items.filter((it, idx) => {
-    const origIdx = items.indexOf(it);
-    const saved = isItemSaved(it, origIdx);
-    if (filterSaved === "SAVED" && !saved) return false;
-    if (filterSaved === "UNSAVED" && saved) return false;
-
-    // Lọc chuyên sâu cho View Tiết Kiệm (viewMode === 'savings')
-    if (viewMode === "savings") {
-      const dgT = parseFloat(it.don_gia_trinh) || 0;
-      const dgTN = parseFloat(it.don_gia_thong_nhat) || 0;
-      const sl = parseFloat(it.so_luong) || 1;
-      const savingVal = dgTN > 0 && dgT > dgTN ? (dgT - dgTN) * sl : 0;
-      if (savingVal <= 0) return false;
-
-      if (savingsFilter === "OVER_12M") {
-        const basis = parseSavingsBasis(it, quoteMatches);
-        if (!basis.timeDelta.isOver12Months) return false;
-      } else if (savingsFilter === "TOP_SAVINGS") {
-        if (savingVal < 50000000) return false; // Chỉ lấy mục giảm trên 50 triệu
-      }
-    }
-
-    if (!searchQuery.trim()) return true;
-    const q = searchQuery.toLowerCase();
-    const itemId = it.id || origIdx + 1;
-    const kw = itemKeywords[itemId] || "";
-    return (
-      (it.ten_vt_goc || it.ten_vt || "").toLowerCase().includes(q) ||
-      (it.ma_vt || "").toLowerCase().includes(q) ||
-      (it.pycvt || "").toLowerCase().includes(q) ||
-      (it.thong_so_kt || it.part_no || "").toLowerCase().includes(q) ||
-      kw.toLowerCase().includes(q) ||
-      String(it.stt || origIdx + 1).includes(q)
-    );
-  });
-
-  const handleSort = (field) => {
-    if (sortField === field) {
-      if (sortOrder === "asc") {
-        setSortOrder("desc");
-      } else {
-        setSortField(null);
-        setSortOrder("asc");
-      }
-    } else {
-      setSortField(field);
-      setSortOrder("asc");
-    }
-  };
-
-  const renderSortIcon = (field) => {
-    if (sortField !== field) {
-      return (
-        <ArrowUpDown className="w-3 h-3 opacity-30 group-hover/th:opacity-80 transition shrink-0 ml-1 inline" />
-      );
-    }
-    if (sortOrder === "asc") {
-      return (
-        <ArrowUp className="w-3.5 h-3.5 text-blue-700 font-extrabold shrink-0 ml-1 inline" />
-      );
-    }
-    return (
-      <ArrowDown className="w-3.5 h-3.5 text-blue-700 font-extrabold shrink-0 ml-1 inline" />
-    );
-  };
-
-  const sortedFilteredItems = useMemo(() => {
-    // Nếu ở chế độ 'savings' và người dùng chưa bấm sort gì, mặc định sort theo giá trị giảm nhiều nhất
-    const effectiveSortField = sortField || (viewMode === "savings" ? "gia_tri_giam" : null);
-    const effectiveSortOrder = sortField ? sortOrder : (viewMode === "savings" ? "desc" : "asc");
-
-    if (!effectiveSortField) return filteredItems;
-    return [...filteredItems].sort((a, b) => {
-      const origIdxA = items.indexOf(a);
-      const origIdxB = items.indexOf(b);
-      const slA = parseFloat(a.so_luong) || 1;
-      const slB = parseFloat(b.so_luong) || 1;
-
-      let valA = 0;
-      let valB = 0;
-
-      if (effectiveSortField === "stt") {
-        valA = parseFloat(a.stt) || origIdxA + 1;
-        valB = parseFloat(b.stt) || origIdxB + 1;
-      } else if (effectiveSortField === "dg_trinh") {
-        valA = parseFloat(a.don_gia_trinh) || 0;
-        valB = parseFloat(b.don_gia_trinh) || 0;
-      } else if (effectiveSortField === "tt_trinh") {
-        valA =
-          parseFloat(a.thanh_tien_trinh) ||
-          slA * (parseFloat(a.don_gia_trinh) || 0);
-        valB =
-          parseFloat(b.thanh_tien_trinh) ||
-          slB * (parseFloat(b.don_gia_trinh) || 0);
-      } else if (effectiveSortField === "dg_thong_nhat") {
-        valA = parseFloat(a.don_gia_thong_nhat) || 0;
-        valB = parseFloat(b.don_gia_thong_nhat) || 0;
-      } else if (effectiveSortField === "tt_thong_nhat") {
-        valA =
-          parseFloat(a.thanh_tien_thong_nhat) ||
-          slA * (parseFloat(a.don_gia_thong_nhat) || 0);
-        valB =
-          parseFloat(b.thanh_tien_thong_nhat) ||
-          slB * (parseFloat(b.don_gia_thong_nhat) || 0);
-      } else if (effectiveSortField === "gia_tri_giam") {
-        const dgTrinhA = parseFloat(a.don_gia_trinh) || 0;
-        const dgTnA = parseFloat(a.don_gia_thong_nhat) || 0;
-        valA = dgTnA > 0 && dgTrinhA > dgTnA ? (dgTrinhA - dgTnA) * slA : 0;
-
-        const dgTrinhB = parseFloat(b.don_gia_trinh) || 0;
-        const dgTnB = parseFloat(b.don_gia_thong_nhat) || 0;
-        valB = dgTnB > 0 && dgTrinhB > dgTnB ? (dgTrinhB - dgTnB) * slB : 0;
-      } else if (effectiveSortField === "lowest_price") {
-        const idA = a.id || origIdxA + 1;
-        const idB = b.id || origIdxB + 1;
-        valA = parseFloat(
-          quoteMatches[idA]?.lowest_price ||
-            a.lowest_quote_price ||
-            a.don_gia_nha_thau_thap_nhat ||
-            0,
-        );
-        valB = parseFloat(
-          quoteMatches[idB]?.lowest_price ||
-            b.lowest_quote_price ||
-            b.don_gia_nha_thau_thap_nhat ||
-            0,
-        );
-      }
-
-      if (valA < valB) return effectiveSortOrder === "asc" ? -1 : 1;
-      if (valA > valB) return effectiveSortOrder === "asc" ? 1 : -1;
-      return (a.stt || origIdxA + 1) - (b.stt || origIdxB + 1);
-    });
-  }, [filteredItems, sortField, sortOrder, viewMode, items, quoteMatches]);
-  const groupedItems = useMemo(() => {
-    if (!groupByPycvt) return { "Tất cả": sortedFilteredItems };
-
-    return sortedFilteredItems.reduce((acc, item) => {
-      const pycvtKey = (item.pycvt || "").trim() || "Chưa phân loại PYCVT";
-      if (!acc[pycvtKey]) acc[pycvtKey] = [];
-      acc[pycvtKey].push(item);
-      return acc;
-    }, {});
-  }, [sortedFilteredItems, groupByPycvt]);
-  const toggleGroupCollapse = (pycvtKey) => {
-    setCollapsedGroups((prev) => {
-      const next = new Set(prev);
-      if (next.has(pycvtKey)) {
-        next.delete(pycvtKey);
-      } else {
-        next.add(pycvtKey);
-      }
-      return next;
-    });
-  };
-  // Summary stats
-  const giam_tru =
+  // KPI summary values
+  const giamTru =
     stats.total_giam_tru !== undefined
       ? stats.total_giam_tru
       : Math.max(0, stats.total_trinh - stats.total_thong_nhat);
-  const pct_giam =
-    stats.total_trinh > 0 ? (giam_tru / stats.total_trinh) * 100 : 0;
+  const pctGiam = stats.total_trinh > 0 ? (giamTru / stats.total_trinh) * 100 : 0;
 
   return (
-    <div className="flex-1 flex flex-col p-4 overflow-hidden bg-slate-100 h-full gap-3">
-      {/* Stats Cards - 5 Cột: Bổ sung Thông số Tiến độ lưu CSDL Thẩm định */}
-      <div className="grid grid-cols-5 gap-3 shrink-0">
-        <StatCard
-          label="Tổng số danh mục"
-          value={`${stats.total_items} mục`}
-          color="slate"
-          sub="Hồ sơ dự toán mua sắm"
-        />
-        <StatCard
-          label="Đã lưu CSDL thẩm định"
-          value={`${savedCount} / ${stats.total_items} mục`}
-          color="teal"
-          sub={`Đạt ${savedPct.toFixed(1)}% danh mục`}
-          progress={savedPct}
-        />
-        <StatCard
-          label="Tổng giá trị trình duyệt"
-          value={`${fmt(stats.total_trinh)} đ`}
-          color="blue"
-          sub="Theo hồ sơ dự toán trình"
-        />
-        <StatCard
-          label="Tổng giá trị thống nhất"
-          value={
-            stats.total_thong_nhat > 0
-              ? `${fmt(stats.total_thong_nhat)} đ`
-              : "—"
-          }
-          color="emerald"
-          sub={stats.total_thong_nhat > 0 ? null : "Chưa có kết quả thẩm định"}
-        />
-        <StatCard
-          label="Giảm trừ / Tiết kiệm"
-          value={stats.total_thong_nhat > 0 ? `${fmt(giam_tru)} đ` : "—"}
-          color="purple"
-          sub={
-            stats.total_thong_nhat > 0
-              ? `(-${pct_giam.toFixed(1)}% so với trình) • Nhấp để xem`
-              : null
-          }
-          onClick={() => {
-            setViewMode((prev) => (prev === "savings" ? "standard" : "savings"));
-          }}
-          active={viewMode === "savings"}
-          activeBadge={viewMode === "savings" ? "Đang xem" : "Xem chi tiết"}
-        />
-      </div>
-
-      {/* Table Container */}
-      <div className="flex-1 bg-white border border-slate-200 rounded-xl shadow-sm flex flex-col overflow-hidden">
-        {/* Toolbar */}
-        <div className="p-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-4 shrink-0">
-          <div className="flex items-center gap-3">
-            <div className="flex items-center gap-2">
-              <Table2 className="w-4 h-4 text-teal-700" />
-              <span className="font-bold text-xs text-slate-800 uppercase tracking-wide">
-                {viewMode === "savings"
-                  ? "Bảng Ma Trận Dự Toán — View Tiết Kiệm & Giảm Trừ"
-                  : viewMode === "coso_dongia"
-                  ? "View 1: Cơ Sở Đơn Giá"
-                  : "Bảng Ma Trận Dự Toán Thẩm Định — Chuẩn 2026"}
+    <div className="flex-1 flex flex-col overflow-hidden bg-slate-50 h-full">
+      {/* 1. ULTRA-COMPACT HORIZONTAL KPI SUMMARY BAR (~54px) */}
+      <section className="bg-white border-b border-slate-200 px-4 py-2 shrink-0 z-20 select-none">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-y-2 divide-x-0 lg:divide-x divide-slate-200 items-center">
+          {/* KPI 1: Tổng số mục */}
+          <div className="lg:pr-4 flex flex-col justify-center">
+            <span className="text-[11px] font-medium text-slate-500 uppercase tracking-wider">
+              Tổng số mục
+            </span>
+            <div className="flex items-baseline gap-1.5 mt-0.5">
+              <span className="text-base font-bold text-slate-900 tabular-nums">
+                {stats.total_items} mục
               </span>
-              <span className="bg-teal-100 text-teal-800 text-[10.5px] px-2 py-0.5 rounded-full font-bold">
-                {filteredItems.length}/{items.length} mục
-              </span>
-
-              {/* Bộ lọc nhanh trạng thái lưu CSDL Thẩm định */}
-              <div className="flex items-center gap-1 bg-slate-200/80 p-0.5 rounded-lg border border-slate-300 text-[10.5px] font-bold ml-1">
-                {/* Nút bật/tắt gom nhóm theo PYCVT */}
-                <button
-                  onClick={() => setGroupByPycvt(!groupByPycvt)}
-                  className={`px-3 py-1.5 rounded-lg font-bold text-xs transition flex items-center gap-1.5 cursor-pointer ${
-                    groupByPycvt
-                      ? "bg-amber-600 text-white shadow-xs"
-                      : "bg-slate-200/80 text-slate-700 hover:bg-slate-300 border border-slate-300"
-                  }`}
-                  title="Gom nhóm danh sách theo số Phiếu yêu cầu vật tư (PYCVT)"
-                >
-                  📂{" "}
-                  {groupByPycvt ? "Đang gom nhóm PYCVT" : "Gom nhóm theo PYCVT"}
-                </button>
-                <button
-                  onClick={() => setFilterSaved("ALL")}
-                  className={`px-2 py-0.5 rounded-md transition cursor-pointer ${filterSaved === "ALL" ? "bg-white text-slate-900 shadow-2xs" : "text-slate-600 hover:text-slate-900"}`}
-                  title="Hiện toàn bộ danh mục"
-                >
-                  Tất Cả ({items.length})
-                </button>
-                <button
-                  onClick={() => setFilterSaved("SAVED")}
-                  className={`px-2 py-0.5 rounded-md transition flex items-center gap-1 cursor-pointer ${filterSaved === "SAVED" ? "bg-emerald-700 text-white shadow-2xs" : "text-emerald-800 hover:bg-emerald-100/60"}`}
-                  title="Chỉ xem các mục ĐÃ LƯU CSDL thẩm định"
-                >
-                  <CheckCircle2 className="w-3 h-3" /> Đã Lưu ({savedCount})
-                </button>
-                <button
-                  onClick={() => setFilterSaved("UNSAVED")}
-                  className={`px-2 py-0.5 rounded-md transition flex items-center gap-1 cursor-pointer ${filterSaved === "UNSAVED" ? "bg-amber-600 text-white shadow-2xs" : "text-amber-800 hover:bg-amber-100/60"}`}
-                  title="Chỉ xem các mục CHƯA LƯU CSDL thẩm định"
-                >
-                  <Clock className="w-3 h-3" /> Chưa Lưu (
-                  {items.length - savedCount})
-                </button>
-              </div>
-
-              {loadingQuotes && (
-                <span className="flex items-center gap-1 text-[10px] font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200 animate-pulse">
-                  <Loader2 className="w-3 h-3 animate-spin" /> Đang bóc tách PDF
-                  Báo giá...
-                </span>
-              )}
-            </div>
-
-            {/* View Mode Switcher */}
-            <div className="flex items-center gap-1 bg-slate-200/80 p-0.5 rounded-lg border border-slate-300 text-xs font-bold ml-2">
-              <button
-                onClick={() => setViewMode("standard")}
-                className={`px-2.5 py-1 rounded-md transition flex items-center gap-1 cursor-pointer ${
-                  viewMode === "standard"
-                    ? "bg-teal-700 text-white shadow-xs"
-                    : "text-slate-700 hover:bg-slate-300/60"
-                }`}
-                title="Bảng ma trận 13 cột chuẩn 2026"
-              >
-                13 Cột Chuẩn
-              </button>
-              <button
-                onClick={() => setViewMode("coso_dongia")}
-                className={`px-2.5 py-1 rounded-md transition flex items-center gap-1 cursor-pointer ${
-                  viewMode === "coso_dongia"
-                    ? "bg-teal-700 text-white shadow-xs"
-                    : "text-slate-700 hover:bg-slate-300/60"
-                }`}
-                title="View 1: Cơ sở đơn giá & Ý kiến thẩm định (13 cột)"
-              >
-                <Layers className="w-3 h-3 text-amber-300" /> View 1: Cơ Sở Đơn
-                Giá
-              </button>
-              <button
-                onClick={() => setViewMode("savings")}
-                className={`px-2.5 py-1 rounded-md transition flex items-center gap-1.5 cursor-pointer ${
-                  viewMode === "savings"
-                    ? "bg-purple-700 text-white shadow-xs ring-1 ring-purple-400"
-                    : "text-purple-900 hover:bg-purple-100/70"
-                }`}
-                title="View Quản Lý Tiết Kiệm: Minh bạch căn cứ, thời gian và quyền tinh chỉnh trực tiếp"
-              >
-                <DollarSign className="w-3.5 h-3.5 text-amber-300 fill-amber-300" />
-                <span>View Tiết Kiệm</span>
-                <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-extrabold ${
-                  viewMode === "savings" ? "bg-purple-900 text-amber-300" : "bg-purple-200 text-purple-900"
-                }`}>
-                  {items.filter(it => (parseFloat(it.don_gia_trinh || 0) - parseFloat(it.don_gia_thong_nhat || it.don_gia_trinh || 0)) > 0).length} mục
-                </span>
-              </button>
-
-              {onNavigateToReducedAudit && (
-                <button
-                  onClick={onNavigateToReducedAudit}
-                  className="px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs shadow-xs transition flex items-center gap-1.5 cursor-pointer ml-1"
-                  title="Chuyển sang Giao diện Đối Soát Giảm (Sheet 4) để rà soát quy cách, thời hạn 12 tháng và loại trừ nhanh"
-                >
-                  <ShieldAlert className="w-3.5 h-3.5 text-amber-200" />
-                  <span>4. Đối Soát Giảm</span>
-                </button>
-              )}
-            </div>
-
-            {/* Bộ lọc phụ riêng khi ở chế độ View Tiết Kiệm */}
-            {viewMode === "savings" && (
-              <div className="flex items-center gap-1 bg-purple-100/80 p-0.5 rounded-lg border border-purple-300 text-xs font-bold ml-1 animate-fadeIn">
-                <button
-                  onClick={() => setSavingsFilter("ALL")}
-                  className={`px-2 py-0.5 rounded-md transition cursor-pointer text-[10.5px] ${
-                    savingsFilter === "ALL"
-                      ? "bg-purple-700 text-white shadow-2xs"
-                      : "text-purple-800 hover:bg-purple-200/60"
-                  }`}
-                >
-                  Tất Cả Mục Giảm
-                </button>
-                <button
-                  onClick={() => setSavingsFilter("TOP_SAVINGS")}
-                  className={`px-2 py-0.5 rounded-md transition cursor-pointer text-[10.5px] flex items-center gap-1 ${
-                    savingsFilter === "TOP_SAVINGS"
-                      ? "bg-purple-700 text-white shadow-2xs"
-                      : "text-purple-800 hover:bg-purple-200/60"
-                  }`}
-                  title="Chỉ xem các mục có số tiền giảm trừ lớn trên 50 triệu đồng"
-                >
-                  <TrendingDown className="w-3 h-3 text-amber-300" />
-                  Top Giảm &gt; 50 Tr
-                </button>
-                <button
-                  onClick={() => setSavingsFilter("OVER_12M")}
-                  className={`px-2 py-0.5 rounded-md transition cursor-pointer text-[10.5px] flex items-center gap-1 ${
-                    savingsFilter === "OVER_12M"
-                      ? "bg-amber-600 text-white shadow-2xs"
-                      : "text-amber-800 hover:bg-amber-100"
-                  }`}
-                  title="Lọc các căn cứ thời gian mua sắm đã quá 12 tháng (cần lưu ý trượt giá)"
-                >
-                  <Calendar className="w-3 h-3" />
-                  Căn Cứ &gt; 12 Tháng
-                </button>
-              </div>
-            )}
-
-            {/* Quick Price Sort Toolbar */}
-            <div className="flex items-center gap-1 bg-slate-200/80 p-0.5 rounded-lg border border-slate-300 text-xs font-bold ml-2">
-              <span className="text-[11px] text-slate-600 px-1.5 flex items-center gap-1 font-semibold">
-                <ArrowUpDown className="w-3 h-3 text-teal-700" /> Sắp xếp giá:
-              </span>
-              <button
-                onClick={() => handleSort("dg_trinh")}
-                className={`px-2.5 py-1 rounded-md transition flex items-center gap-1 cursor-pointer ${
-                  sortField === "dg_trinh"
-                    ? "bg-[#003366] text-white shadow-xs font-extrabold"
-                    : "text-slate-700 hover:bg-slate-300/70"
-                }`}
-                title="Sắp xếp theo Đơn giá trình: Thấp ➔ Cao hoặc Cao ➔ Thấp"
-              >
-                <span>ĐG Trình</span>
-                {sortField === "dg_trinh" ? (
-                  <span className="text-[10px] bg-blue-900/80 px-1.5 py-0.2 rounded font-black text-amber-200">
-                    {sortOrder === "asc" ? "↑ Thấp ➔ Cao" : "↓ Cao ➔ Thấp"}
-                  </span>
-                ) : (
-                  <ArrowUpDown className="w-2.5 h-2.5 opacity-40" />
-                )}
-              </button>
-              <button
-                onClick={() => handleSort("dg_thong_nhat")}
-                className={`px-2.5 py-1 rounded-md transition flex items-center gap-1 cursor-pointer ${
-                  sortField === "dg_thong_nhat"
-                    ? "bg-emerald-700 text-white shadow-xs font-extrabold"
-                    : "text-slate-700 hover:bg-slate-300/70"
-                }`}
-                title="Sắp xếp theo Đơn giá thống nhất: Thấp ➔ Cao hoặc Cao ➔ Thấp"
-              >
-                <span>ĐG Thống Nhất</span>
-                {sortField === "dg_thong_nhat" ? (
-                  <span className="text-[10px] bg-emerald-900/80 px-1.5 py-0.2 rounded font-black text-amber-200">
-                    {sortOrder === "asc" ? "↑ Thấp ➔ Cao" : "↓ Cao ➔ Thấp"}
-                  </span>
-                ) : (
-                  <ArrowUpDown className="w-2.5 h-2.5 opacity-40" />
-                )}
-              </button>
-              {sortField && (
-                <button
-                  onClick={() => {
-                    setSortField(null);
-                    setSortOrder("asc");
-                  }}
-                  className="px-2 py-0.5 text-[10.5px] text-red-700 hover:bg-red-100 rounded-md cursor-pointer font-bold transition ml-0.5"
-                  title="Hủy sắp xếp, quay về thứ tự STT gốc ban đầu"
-                >
-                  ✕ Mặc định
-                </button>
-              )}
+              <span className="text-[11px] text-slate-400">Hồ sơ dự toán</span>
             </div>
           </div>
 
-          <div className="flex items-center gap-3">
-            {/* Master 1-Click Automation Button */}
-            <button
-              onClick={handleRunAll5Pillars}
-              disabled={runningAllPillars}
-              className="bg-purple-700 hover:bg-purple-800 disabled:opacity-50 text-white px-3 py-1.5 rounded-lg text-xs font-bold shadow-sm flex items-center gap-1.5 transition cursor-pointer"
-              title="Chạy 1 mạch tự động 5 khối chứng cứ cho tất cả danh mục vật tư"
-            >
-              {runningAllPillars ? (
-                <>
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-purple-200" />
-                  <span>Đang chạy tất cả...</span>
-                </>
-              ) : (
-                <>
-                  <Zap className="w-3.5 h-3.5 text-amber-300 fill-amber-300" />
-                  <span>⚡ Tra Cứu Tự Động Tất Cả (1-Click All)</span>
-                </>
-              )}
-            </button>
+          {/* KPI 2: Tiến độ lưu CSDL thẩm định */}
+          <div className="lg:px-4 flex flex-col justify-center">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-medium text-slate-500 uppercase tracking-wider">
+                Tiến độ thẩm định
+              </span>
+              <span className="text-[11px] font-semibold text-[#0F6CBD] tabular-nums">
+                {savedPct.toFixed(0)}%
+              </span>
+            </div>
+            <div className="flex items-center gap-2.5 mt-1">
+              <span className="text-sm font-bold text-slate-900 tabular-nums shrink-0">
+                {counts.saved} / {counts.all} mục
+              </span>
+              <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-[#0F6CBD] rounded-full transition-all duration-300"
+                  style={{ width: `${Math.min(100, savedPct)}%` }}
+                />
+              </div>
+            </div>
+          </div>
 
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 absolute left-2.5 top-2.5 text-slate-400" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Tìm từ khóa, tên vật tư, ERP..."
-                className="pl-8 pr-8 py-1.5 text-xs border border-slate-300 rounded-lg w-56 bg-white focus:outline-none focus:ring-2 focus:ring-teal-500"
-              />
-              {searchQuery && (
-                <button
-                  onClick={() => setSearchQuery("")}
-                  className="absolute right-2.5 top-2 text-slate-400 hover:text-slate-600 text-xs"
-                >
-                  ✕
-                </button>
+          {/* KPI 3: Tổng giá trình duyệt */}
+          <div className="lg:px-4 flex flex-col justify-center">
+            <span className="text-[11px] font-medium text-slate-500 uppercase tracking-wider">
+              Tổng giá đề nghị
+            </span>
+            <div className="mt-0.5">
+              <span className="text-base font-bold text-slate-800 tabular-nums">
+                {fmtVnd(stats.total_trinh)}
+              </span>
+            </div>
+          </div>
+
+          {/* KPI 4: Tổng giá thẩm định */}
+          <div className="lg:px-4 flex flex-col justify-center">
+            <span className="text-[11px] font-medium text-slate-500 uppercase tracking-wider">
+              Tổng giá thống nhất
+            </span>
+            <div className="mt-0.5">
+              <span className="text-base font-bold text-[#0F6CBD] tabular-nums">
+                {stats.total_thong_nhat > 0 ? fmtVnd(stats.total_thong_nhat) : "—"}
+              </span>
+            </div>
+          </div>
+
+          {/* KPI 5: Giảm trừ / Tiết kiệm (click lọc nhanh mục giảm) */}
+          <div
+            onClick={() => setFilterTab((prev) => (prev === "savings" ? "all" : "savings"))}
+            title="Bấm để lọc nhanh các mục có giá trị giảm trừ / tiết kiệm"
+            className={`col-span-2 sm:col-span-1 lg:pl-4 flex flex-col justify-center cursor-pointer rounded-md transition ${
+              filterTab === "savings" ? "bg-emerald-50/70 -my-1 py-1 pr-2" : "hover:bg-slate-50"
+            }`}
+          >
+            <span className="text-[11px] font-medium text-slate-500 uppercase tracking-wider flex items-center justify-between">
+              <span>Giảm trừ / Tiết kiệm</span>
+              {filterTab === "savings" && (
+                <span className="text-[10px] font-semibold text-emerald-700 normal-case">
+                  Đang lọc
+                </span>
+              )}
+            </span>
+            <div className="flex items-center gap-1.5 mt-0.5">
+              <span className="text-base font-bold text-emerald-600 tabular-nums">
+                {giamTru > 0 ? `-${fmtVnd(giamTru)}` : "0 ₫"}
+              </span>
+              {giamTru > 0 && (
+                <span className="px-1.5 py-0.5 text-[11px] font-semibold rounded bg-emerald-50 text-emerald-700 border border-emerald-200/80 tabular-nums">
+                  -{pctGiam.toFixed(2)}%
+                </span>
               )}
             </div>
-            <button
-              onClick={() => (window.location.href = "/api/export-excel")}
-              className="bg-teal-700 hover:bg-teal-800 text-white px-3 py-1.5 rounded-lg text-xs font-bold shadow-sm flex items-center gap-1.5 transition"
-            >
-              <Download className="w-3.5 h-3.5" /> Xuất Excel
-            </button>
           </div>
         </div>
+      </section>
 
-        {/* Realtime Batch Progress Card */}
-        {batchProgress.isOpen && (
-          <div className="mx-4 my-2 p-3.5 bg-gradient-to-r from-purple-950 via-indigo-950 to-slate-900 text-white rounded-xl shadow-xl border border-purple-500/30 animate-in fade-in duration-200">
-            <div className="flex items-center justify-between mb-2">
-              <div className="flex items-center gap-3">
-                {batchProgress.status === "running" ? (
-                  <div className="p-2 bg-purple-500/20 rounded-lg border border-purple-400/30">
-                    <Loader2 className="w-5 h-5 text-purple-300 animate-spin" />
-                  </div>
-                ) : batchProgress.status === "completed" ? (
-                  <div className="p-2 bg-emerald-500/20 rounded-lg border border-emerald-400/30">
-                    <CheckCircle2 className="w-5 h-5 text-emerald-400" />
-                  </div>
-                ) : (
-                  <div className="p-2 bg-amber-500/20 rounded-lg border border-amber-400/30">
-                    <AlertCircle className="w-5 h-5 text-amber-400" />
-                  </div>
-                )}
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="font-bold text-sm tracking-wide text-white">
-                      ⚡ Tra Cứu Nhanh & Kiểm Soát Quy Cách Kỹ Thuật (Server Multi-thread)
-                    </span>
-                    <span className="text-[11px] bg-purple-500/40 text-purple-200 px-2.5 py-0.5 rounded-full font-mono font-bold">
-                      {batchProgress.percent}% ({batchProgress.current}/{batchProgress.total} mục)
-                    </span>
-                    {batchProgress.elapsed_seconds > 0 && (
-                      <span className="text-[11px] text-slate-300 bg-slate-800/80 px-2 py-0.5 rounded-full font-mono">
-                        ⏱️ {batchProgress.elapsed_seconds}s
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-xs text-purple-200/90 mt-0.5 truncate max-w-2xl">
-                    {batchProgress.status === "running" && batchProgress.current_item
-                      ? `Đang đối soát: ${batchProgress.current_item}`
-                      : batchProgress.message}
-                  </p>
-                </div>
-              </div>
+      {/* 2. UNIFIED, CONSISTENT FILTER & ACTION TOOLBAR (Height: 44px, all controls h-8) */}
+      <section className="h-11 bg-slate-50/90 border-b border-slate-200 px-4 flex items-center justify-between gap-3 shrink-0 z-20 overflow-x-auto select-none">
+        {/* Trái: Search + Segmented Status Filter Tabs */}
+        <div className="flex items-center gap-2.5 shrink-0">
+          <div className="relative w-56 sm:w-64">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Tìm mã ERP, tên vật tư, quy cách..."
+              className="w-full h-8 pl-8 pr-7 text-xs bg-white border border-slate-200 rounded-md text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-[#0F6CBD] focus:ring-1 focus:ring-[#0F6CBD]/40 transition"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery("")}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
 
-              <div className="flex items-center gap-2">
-                {batchProgress.status === "running" && (
-                  <button
-                    onClick={handleStopBatch}
-                    className="bg-rose-600 hover:bg-rose-700 text-white text-xs px-3 py-1.5 rounded-lg font-semibold transition cursor-pointer shadow-sm"
-                  >
-                    ✕ Dừng
-                  </button>
-                )}
-                {batchProgress.status !== "running" && (
-                  <button
-                    onClick={() => setBatchProgress((prev) => ({ ...prev, isOpen: false }))}
-                    className="bg-slate-700 hover:bg-slate-600 text-slate-200 text-xs px-3 py-1.5 rounded-lg font-semibold transition cursor-pointer shadow-sm"
-                  >
-                    Đóng
-                  </button>
-                )}
-              </div>
+          {/* Segmented Filter Tabs (h-8 đồng nhất) */}
+          <div className="h-8 p-0.5 bg-slate-200/70 rounded-md flex items-center gap-0.5 border border-slate-200/80">
+            <button
+              type="button"
+              onClick={() => {
+                setFilterTab("all");
+                setOnlyOver12M(false);
+              }}
+              className={`h-7 px-2.5 rounded text-xs font-medium transition cursor-pointer ${
+                filterTab === "all"
+                  ? "bg-white text-slate-900 shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              Tất cả <span className="ml-0.5 text-[11px] text-slate-400 tabular-nums">({counts.all})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setFilterTab("savings")}
+              className={`h-7 px-2.5 rounded text-xs font-medium transition flex items-center gap-1.5 cursor-pointer ${
+                filterTab === "savings"
+                  ? "bg-white text-slate-900 shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+              <span>Giảm giá</span>
+              <span className="text-[11px] text-slate-400 tabular-nums">({counts.savings})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setFilterTab("saved");
+                setOnlyOver12M(false);
+              }}
+              className={`h-7 px-2.5 rounded text-xs font-medium transition flex items-center gap-1.5 cursor-pointer ${
+                filterTab === "saved"
+                  ? "bg-white text-slate-900 shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-[#0F6CBD]" />
+              <span>Đã lưu</span>
+              <span className="text-[11px] text-slate-400 tabular-nums">({counts.saved})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setFilterTab("unsaved");
+                setOnlyOver12M(false);
+              }}
+              className={`h-7 px-2.5 rounded text-xs font-medium transition flex items-center gap-1.5 cursor-pointer ${
+                filterTab === "unsaved"
+                  ? "bg-white text-slate-900 shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+              <span>Chưa lưu</span>
+              <span className="text-[11px] text-slate-400 tabular-nums">({counts.unsaved})</span>
+            </button>
+          </div>
+
+          {filterTab === "savings" && (
+            <button
+              type="button"
+              onClick={() => setOnlyOver12M((v) => !v)}
+              className={`h-8 px-2.5 rounded-md text-xs font-medium border transition flex items-center gap-1.5 cursor-pointer ${
+                onlyOver12M
+                  ? "bg-amber-50 border-amber-300 text-amber-800"
+                  : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
+              }`}
+              title="Lọc các căn cứ thời gian mua sắm đã quá 12 tháng"
+            >
+              <Calendar className="w-3.5 h-3.5 text-amber-600" />
+              <span>&gt; 12 tháng</span>
+            </button>
+          )}
+        </div>
+
+        {/* Phải: Gom nhóm + Sắp xếp + 1 nút Primary Action duy nhất (#0F6CBD) */}
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setGroupByPycvt((v) => !v)}
+            className={`h-8 px-2.5 rounded-md text-xs font-medium border transition flex items-center gap-1.5 cursor-pointer ${
+              groupByPycvt
+                ? "bg-[#EFF6FC] border-[#0F6CBD]/40 text-[#0F548C]"
+                : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
+            }`}
+            title="Gom nhóm danh sách theo số Phiếu yêu cầu vật tư (PYCVT)"
+          >
+            <FolderKanban className="w-3.5 h-3.5" />
+            <span>Gom PYCVT</span>
+          </button>
+
+          <div className="relative">
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value)}
+              className="h-8 pl-2.5 pr-7 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-md text-xs font-medium focus:outline-none focus:border-[#0F6CBD] appearance-none cursor-pointer"
+            >
+              <option value="stt">Sắp xếp: STT gốc</option>
+              <option value="diffDesc">Giảm trừ nhiều nhất</option>
+              <option value="totalDesc">Giá trị lớn nhất</option>
+              <option value="dgTrinhDesc">ĐG trình: Cao → Thấp</option>
+              <option value="dgTrinhAsc">ĐG trình: Thấp → Cao</option>
+            </select>
+            <ChevronDown className="w-3.5 h-3.5 text-slate-400 absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+          </div>
+
+          <button
+            type="button"
+            onClick={handleRunAll5Pillars}
+            disabled={runningAllPillars}
+            className="h-8 px-3 rounded-md text-xs font-medium bg-[#0F6CBD] hover:bg-[#115EA3] active:bg-[#0F548C] disabled:opacity-50 text-white shadow-xs transition flex items-center gap-1.5 cursor-pointer"
+            title="Chạy tự động đối soát 5 cơ sở cho toàn bộ danh mục"
+          >
+            {runningAllPillars ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>Đang đối soát...</span>
+              </>
+            ) : (
+              <>
+                <Zap className="w-3.5 h-3.5" />
+                <span>Chạy đối chiếu 5 cơ sở</span>
+              </>
+            )}
+          </button>
+        </div>
+      </section>
+
+      {/* Realtime Batch Progress Banner (chỉ hiện khi đang chạy batch) */}
+      {batchProgress.isOpen && (
+        <div className="bg-slate-900 text-white px-4 py-2.5 border-b border-slate-800 shrink-0">
+          <div className="flex items-center justify-between gap-3 mb-1.5">
+            <div className="flex items-center gap-2.5 min-w-0">
+              {batchProgress.status === "running" ? (
+                <Loader2 className="w-4 h-4 text-blue-400 animate-spin shrink-0" />
+              ) : batchProgress.status === "completed" ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              ) : (
+                <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+              )}
+              <span className="text-xs font-semibold truncate">
+                {batchProgress.status === "running" && batchProgress.current_item
+                  ? `Đang đối soát (${batchProgress.current}/${batchProgress.total}): ${batchProgress.current_item}`
+                  : batchProgress.message}
+              </span>
+              <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-800 text-blue-300 shrink-0 tabular-nums">
+                {batchProgress.percent}%
+              </span>
+              {batchProgress.elapsed_seconds > 0 && (
+                <span className="text-[11px] font-mono text-slate-400 shrink-0 tabular-nums">
+                  {batchProgress.elapsed_seconds}s
+                </span>
+              )}
             </div>
 
-            {/* Progress Bar */}
-            <div className="w-full bg-slate-800/80 rounded-full h-2.5 overflow-hidden p-0.5 border border-purple-500/20 mb-2">
-              <div
-                className="bg-gradient-to-r from-purple-500 via-indigo-400 to-emerald-400 h-full rounded-full transition-all duration-300 shadow-sm"
-                style={{ width: `${batchProgress.percent}%` }}
-              />
-            </div>
-
-            {/* Stats row */}
-            <div className="flex items-center gap-4 text-xs text-slate-300 pt-1.5 border-t border-white/10 flex-wrap">
-              <div className="flex items-center gap-1.5 text-emerald-300">
-                <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                <span>Khớp đúng Model/Quy cách: <strong>{batchProgress.exact_match_count}</strong> mục</span>
-              </div>
-              <div className="flex items-center gap-1.5 text-amber-300">
-                <span className="w-2 h-2 rounded-full bg-amber-400" />
-                <span>Phân tích lý do kỹ thuật (khác quy cách/OEM): <strong>{batchProgress.spec_exclusion_count}</strong> mục</span>
-              </div>
+            <div className="flex items-center gap-2 shrink-0">
               {batchProgress.total_savings > 0 && (
-                <div className="flex items-center gap-1.5 text-emerald-300 font-bold ml-auto">
-                  <span>💰 Tổng mức giảm tiết kiệm: {batchProgress.total_savings.toLocaleString("vi-VN")} đ</span>
-                </div>
+                <span className="text-xs font-semibold text-emerald-400 tabular-nums hidden md:inline">
+                  Tiết kiệm: {fmtVnd(batchProgress.total_savings)}
+                </span>
+              )}
+              {batchProgress.status === "running" ? (
+                <button
+                  type="button"
+                  onClick={handleStopBatch}
+                  className="h-6 px-2.5 rounded text-[11px] font-medium bg-rose-600 hover:bg-rose-700 text-white cursor-pointer"
+                >
+                  Dừng
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setBatchProgress((prev) => ({ ...prev, isOpen: false }))}
+                  className="h-6 px-2.5 rounded text-[11px] font-medium bg-slate-700 hover:bg-slate-600 text-slate-200 cursor-pointer"
+                >
+                  Đóng
+                </button>
               )}
             </div>
           </div>
-        )}
 
-        {/* Scrollable Table */}
-        <div className="flex-1 overflow-auto">
-          <table className="w-full text-xs text-left border-collapse min-w-[1950px]">
-            <thead className="bg-slate-100 text-slate-700 font-bold sticky top-0 z-20 border-b border-slate-300 shadow-sm">
-              <tr>
-                {/* Fixed Common Columns 1..3 */}
-                <th
-                  onClick={() => handleSort("stt")}
-                  className="py-3 px-2 text-center w-10 sticky left-0 bg-slate-100 border-r border-slate-200 z-30 cursor-pointer select-none hover:bg-slate-200 transition group/th"
-                  title="Nhấp để sắp xếp theo STT (Tăng dần / Giảm dần / Reset)"
-                >
-                  <div className="flex items-center justify-center gap-0.5">
-                    <span>1. STT</span>
-                    {renderSortIcon("stt")}
-                  </div>
-                </th>
-                <th className="py-3 px-2 text-center w-24 sticky left-10 bg-slate-100 border-r border-slate-200 z-30">
-                  2. PYCVT
-                </th>
-                <th className="py-3 px-3 w-56 sticky left-[136px] bg-slate-100 border-r border-slate-200 z-30 shadow-sm">
-                  3. Tên vật tư
-                </th>
+          <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+            <div
+              className="h-full bg-[#0F6CBD] rounded-full transition-all duration-300"
+              style={{ width: `${batchProgress.percent}%` }}
+            />
+          </div>
+        </div>
+      )}
 
-                {/* NEW COLUMN: Từ Khóa Tra Cứu Dùng Chung 5 Cơ Sở */}
-                <th className="py-3 px-3 w-48 border-r border-slate-200 bg-purple-100/80 text-purple-950 font-extrabold flex items-center gap-1">
-                  <Key className="w-3.5 h-3.5 text-purple-700" /> 🔑 Từ Khóa Tra
-                  Cứu (5 Cơ Sở)
+      {/* 3. MAIN WORKSPACE: HIGH-DENSITY DATA TABLE + SLIDE-OUT DETAIL DRAWER */}
+      <div className="flex-1 flex overflow-hidden relative bg-white min-h-0">
+        {/* Bảng dữ liệu mật độ cao (cuộn độc lập) */}
+        <div className="flex-1 overflow-auto relative">
+          <table className="w-full border-collapse text-left text-xs">
+            <thead className="sticky top-0 z-20 bg-slate-100/95 backdrop-blur-xs text-slate-600 font-semibold border-b border-slate-200 select-none">
+              <tr className="h-9">
+                <th className="sticky left-0 z-30 bg-slate-100 w-11 px-2 text-center border-r border-slate-200/70">
+                  STT
                 </th>
-
-                <th className="py-3 px-3 w-52 border-r border-slate-200">
-                  4. Thông số KT
+                <th className="sticky left-11 z-30 bg-slate-100 w-28 px-2.5 border-r border-slate-200 sticky-left-shadow">
+                  Mã ERP
                 </th>
-                <th className="py-3 px-2 text-center w-12 border-r border-slate-200">
-                  5. ĐVT
+                <th className="min-w-[260px] max-w-[360px] px-3 border-r border-slate-200/70">
+                  Tên vật tư &amp; Quy cách kỹ thuật
                 </th>
-                <th className="py-3 px-2 text-right w-14 border-r border-slate-200">
-                  6. SL
+                <th className="w-14 px-2 text-center border-r border-slate-200/70">ĐVT</th>
+                <th className="w-14 px-2 text-right border-r border-slate-200/70">SL</th>
+                <th className="w-32 px-3 text-right border-r border-slate-200/70">Đơn giá ĐN</th>
+                <th className="w-32 px-3 text-right border-r border-slate-200/70 bg-[#EFF6FC]/60 text-[#0F548C]">
+                  Đơn giá TĐ
                 </th>
-                <th className="py-3 px-3 w-28 border-r border-slate-200">
-                  7. HSX/XX
+                <th className="w-36 px-3 text-right border-r border-slate-200/70">Thành tiền TĐ</th>
+                <th className="w-24 px-2.5 text-right border-r border-slate-200/70">Chênh lệch</th>
+                <th className="w-56 px-3 border-r border-slate-200/70">
+                  Trạng thái &amp; 5 nguồn đối chiếu
                 </th>
-                <th className="py-3 px-3 text-center w-28 border-r border-slate-200 font-mono">
-                  8. Mã ERP
-                </th>
-                <th
-                  onClick={() => handleSort("dg_trinh")}
-                  className={`py-3 px-3 text-right w-32 border-r border-slate-200 cursor-pointer select-none transition group/th ${
-                    sortField === "dg_trinh"
-                      ? "bg-blue-100 text-blue-950 font-black ring-1 ring-blue-400 inset-0 shadow-inner"
-                      : "bg-blue-50 text-[#003366] hover:bg-blue-100/70"
-                  }`}
-                  title="Nhấp để sắp xếp theo Đơn giá trình: Thấp ➔ Cao hoặc Cao ➔ Thấp"
-                >
-                  <div className="flex items-center justify-end gap-1">
-                    <span>9. ĐG Trình</span>
-                    {renderSortIcon("dg_trinh")}
-                  </div>
-                </th>
-
-                {/* Conditional View Columns */}
-                {viewMode === "savings" ? (
-                  <>
-                    <th className="py-3 px-3 w-80 border-r border-slate-200 bg-purple-100/90 text-purple-950 font-bold">
-                      <div className="flex items-center gap-1.5">
-                        <Key className="w-3.5 h-3.5 text-purple-700" />
-                        <span>10. Căn Cứ Giảm Giá (Bản Chất Nguồn)</span>
-                      </div>
-                    </th>
-                    <th className="py-3 px-3 w-56 border-r border-slate-200 bg-amber-100/80 text-amber-950 font-bold">
-                      <div className="flex items-center gap-1.5">
-                        <Calendar className="w-3.5 h-3.5 text-amber-800" />
-                        <span>11. Thời Gian Căn Cứ & Hiệu Lực</span>
-                      </div>
-                    </th>
-                    <th
-                      onClick={() => handleSort("dg_thong_nhat")}
-                      className={`py-3 px-3 text-right w-36 border-r border-slate-200 cursor-pointer select-none transition group/th ${
-                        sortField === "dg_thong_nhat"
-                          ? "bg-emerald-200 text-emerald-950 font-black ring-1 ring-emerald-400 inset-0 shadow-inner"
-                          : "bg-emerald-50 text-emerald-950 hover:bg-emerald-100/70"
-                      }`}
-                      title="Nhấp để sắp xếp theo Đơn giá thống nhất"
-                    >
-                      <div className="flex items-center justify-end gap-1">
-                        <span>12. ĐG Duyệt</span>
-                        {renderSortIcon("dg_thong_nhat")}
-                      </div>
-                    </th>
-                    <th
-                      onClick={() => handleSort("gia_tri_giam")}
-                      className={`py-3 px-3 text-right w-44 border-r border-slate-200 cursor-pointer select-none transition group/th ${
-                        sortField === "gia_tri_giam" || (!sortField && viewMode === "savings")
-                          ? "bg-emerald-100 text-emerald-950 font-black ring-1 ring-emerald-400 inset-0 shadow-inner"
-                          : "bg-emerald-50 text-emerald-900 hover:bg-emerald-100/70"
-                      }`}
-                      title="Nhấp để sắp xếp theo Tiền Tiết Kiệm (Mặc định giảm nhiều ➔ giảm ít)"
-                    >
-                      <div className="flex items-center justify-end gap-1 font-mono">
-                        <TrendingDown className="w-3.5 h-3.5 text-emerald-700" />
-                        <span>13. Tiền Tiết Kiệm</span>
-                        {renderSortIcon("gia_tri_giam")}
-                      </div>
-                    </th>
-                  </>
-                ) : viewMode === "standard" ? (
-                  <>
-                    <th
-                      onClick={() => handleSort("tt_trinh")}
-                      className={`py-3 px-3 text-right w-36 border-r border-slate-200 cursor-pointer select-none transition group/th ${
-                        sortField === "tt_trinh"
-                          ? "bg-blue-100 text-blue-950 font-black ring-1 ring-blue-400 inset-0 shadow-inner"
-                          : "bg-blue-50 text-[#003366] hover:bg-blue-100/70"
-                      }`}
-                      title="Nhấp để sắp xếp theo Thành tiền trình: Thấp ➔ Cao hoặc Cao ➔ Thấp"
-                    >
-                      <div className="flex items-center justify-end gap-1">
-                        <span>10. TT Trình</span>
-                        {renderSortIcon("tt_trinh")}
-                      </div>
-                    </th>
-                    <th
-                      onClick={() => handleSort("dg_thong_nhat")}
-                      className={`py-3 px-3 text-right w-32 border-r border-slate-200 cursor-pointer select-none transition group/th ${
-                        sortField === "dg_thong_nhat"
-                          ? "bg-emerald-100 text-emerald-950 font-black ring-1 ring-emerald-400 inset-0 shadow-inner"
-                          : "bg-emerald-50 text-emerald-900 hover:bg-emerald-100/70"
-                      }`}
-                      title="Nhấp để sắp xếp theo Đơn giá thống nhất: Thấp ➔ Cao hoặc Cao ➔ Thấp"
-                    >
-                      <div className="flex items-center justify-end gap-1">
-                        <span>11. ĐG Thống Nhất</span>
-                        {renderSortIcon("dg_thong_nhat")}
-                      </div>
-                    </th>
-                    <th
-                      onClick={() => handleSort("tt_thong_nhat")}
-                      className={`py-3 px-3 text-right w-36 border-r border-slate-200 cursor-pointer select-none transition group/th ${
-                        sortField === "tt_thong_nhat"
-                          ? "bg-emerald-100 text-emerald-950 font-black ring-1 ring-emerald-400 inset-0 shadow-inner"
-                          : "bg-emerald-50 text-emerald-900 hover:bg-emerald-100/70"
-                      }`}
-                      title="Nhấp để sắp xếp theo Thành tiền thống nhất: Thấp ➔ Cao hoặc Cao ➔ Thấp"
-                    >
-                      <div className="flex items-center justify-end gap-1">
-                        <span>12. TT Thống Nhất</span>
-                        {renderSortIcon("tt_thong_nhat")}
-                      </div>
-                    </th>
-                    <th className="py-3 px-3 text-right w-20 border-r border-slate-200 bg-amber-50 text-amber-900">
-                      13. % Giảm
-                    </th>
-                  </>
-                ) : (
-                  <>
-                    <th className="py-3 px-3 w-72 border-r border-slate-200 bg-amber-50/80 text-amber-950 font-bold">
-                      10. Ghi chú cơ sở đơn giá
-                    </th>
-                    <th
-                      onClick={() => handleSort("lowest_price")}
-                      className={`py-3 px-3 text-right w-44 border-r border-slate-200 cursor-pointer select-none transition group/th ${
-                        sortField === "lowest_price"
-                          ? "bg-purple-100 text-purple-950 font-black ring-1 ring-purple-400 inset-0 shadow-inner"
-                          : "bg-purple-50 text-purple-950 hover:bg-purple-100/70"
-                      }`}
-                      title="Nhấp để sắp xếp theo Đơn giá nhà thầu thấp nhất: Thấp ➔ Cao hoặc Cao ➔ Thấp"
-                    >
-                      <div className="flex items-center justify-end gap-1">
-                        <span>11. ĐG Nhà thầu thấp nhất</span>
-                        {renderSortIcon("lowest_price")}
-                      </div>
-                    </th>
-                    <th className="py-3 px-3 w-48 border-r border-slate-200 bg-purple-50 text-purple-950 font-bold">
-                      12. Tên Nhà thầu thấp nhất
-                    </th>
-                    <th className="py-3 px-3 w-80 min-w-[280px] border-r border-slate-200 bg-teal-50/90 text-teal-950 font-bold">
-                      <div className="flex items-center gap-1.5">
-                        <FileText className="w-3.5 h-3.5 text-teal-700" />
-                        <span>13. Ý kiến thẩm định (TTĐ)</span>
-                      </div>
-                    </th>
-                  </>
-                )}
-
-                {/* Sticky Right Action */}
-                <th className="py-3 px-2 text-center w-24 sticky right-0 bg-slate-100 border-l border-slate-200 z-30 shadow-sm">
-                  Kết quả
+                <th className="sticky right-0 z-30 bg-slate-100 w-24 px-2 text-center border-l border-slate-200 sticky-right-shadow">
+                  Thao tác
                 </th>
               </tr>
             </thead>
 
-            <tbody className="divide-y divide-slate-200/80">
-              {Object.keys(groupedItems).length === 0 ? (
+            <tbody className="divide-y divide-slate-100 text-slate-700">
+              {visibleItems.length === 0 ? (
                 <tr>
-                  <td
-                    colSpan={14}
-                    className="text-center py-16 text-slate-400 text-xs italic"
-                  >
-                    {searchQuery
-                      ? `Không tìm thấy mục nào khớp "${searchQuery}"`
-                      : "Chưa có dòng dự toán. Hãy nạp file Excel."}
+                  <td colSpan={11} className="py-16 text-center">
+                    <div className="flex flex-col items-center justify-center">
+                      <Search className="w-6 h-6 text-slate-300 mb-2" />
+                      <p className="text-sm font-medium text-slate-700">
+                        Không tìm thấy vật tư phù hợp
+                      </p>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        Thử thay đổi từ khóa tìm kiếm hoặc bộ lọc trạng thái phía trên.
+                      </p>
+                      {(searchQuery || filterTab !== "all") && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSearchQuery("");
+                            setFilterTab("all");
+                            setOnlyOver12M(false);
+                          }}
+                          className="mt-3 h-7 px-3 rounded-md text-xs font-medium bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 cursor-pointer"
+                        >
+                          Xóa bộ lọc
+                        </button>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ) : (
-                Object.entries(groupedItems).map(([pycvtKey, itemsInGroup]) => {
-                  const isCollapsed = collapsedGroups.has(pycvtKey);
-
-                  // 2. Tính toán tổng tiền nhóm...
-                  const groupTotalTrinh = itemsInGroup.reduce((sum, it) => {
-                    const sl = parseFloat(it.so_luong) || 1;
-                    const dgTrinh = parseFloat(it.don_gia_trinh) || 0;
-                    return (
-                      sum + (parseFloat(it.thanh_tien_trinh) || sl * dgTrinh)
-                    );
-                  }, 0);
-
-                  const groupTotalThongNhat = itemsInGroup.reduce((sum, it) => {
-                    const sl = parseFloat(it.so_luong) || 1;
-                    const dgTN = parseFloat(it.don_gia_thong_nhat) || 0;
-                    return (
-                      sum +
-                      (parseFloat(it.thanh_tien_thong_nhat) ||
-                        (dgTN > 0 ? sl * dgTN : 0))
-                    );
-                  }, 0);
+                Object.entries(groupedVisibleItems).map(([groupKey, entries]) => {
+                  const isCollapsed = collapsedGroups.has(groupKey);
                   return (
-                    <React.Fragment key={pycvtKey}>
-                      {/* Dòng tiêu đề nhóm PYCVT ghim sticky chuẩn khung nhìn bảng */}
-                      {/* Dòng tiêu đề nhóm PYCVT (Chỉ hiển thị khi bật gom nhóm, bấm vào để Thu gọn / Mở rộng) */}
+                    <React.Fragment key={groupKey}>
                       {groupByPycvt && (
                         <tr
-                          onClick={() => toggleGroupCollapse(pycvtKey)}
-                          className="bg-amber-50/98 border-y-2 border-amber-300 cursor-pointer hover:bg-amber-200/50 transition-colors select-none group/row"
-                          title="Nhấp để thu gọn / mở rộng nhóm vật tư này"
+                          onClick={() => toggleGroupCollapse(groupKey)}
+                          className="bg-slate-100/90 hover:bg-slate-200/60 cursor-pointer border-y border-slate-200"
                         >
-                          <td colSpan={15} className="p-0 relative">
-                            <div className="py-2.5 px-4 flex items-center justify-between sticky left-0 w-screen max-w-full bg-amber-100/98 shadow-sm z-20">
-                              <div className="flex items-center gap-2.5">
-                                <span className="w-5 h-5 rounded bg-amber-200 text-amber-950 flex items-center justify-center font-bold text-xs shadow-2xs group-hover/row:bg-amber-300 transition">
-                                  {isCollapsed ? "▶" : "▼"}
-                                </span>
-                                <span className="text-amber-950 font-extrabold text-xs uppercase tracking-wide">
-                                  📌 Nhóm Phiếu yêu cầu (PYCVT):
-                                </span>
-                                <span className="font-black text-amber-950 underline bg-amber-200 px-2 py-0.5 rounded text-xs">
-                                  {pycvtKey}
-                                </span>
-                                <span className="px-2.5 py-0.5 rounded-full bg-amber-300 text-amber-950 text-[11px] font-black shadow-2xs">
-                                  {itemsInGroup.length} vật tư
-                                </span>
-                              </div>
-
-                              <div className="flex items-center gap-6 font-mono text-xs pr-8">
-                                <span className="text-blue-950 font-bold bg-white/90 px-2.5 py-1 rounded-md border border-blue-200 shadow-2xs">
-                                  Tổng TT Trình:{" "}
-                                  <strong className="font-black text-blue-900">
-                                    {fmt(groupTotalTrinh)} đ
-                                  </strong>
-                                </span>
-                                <span className="text-emerald-950 font-bold bg-white/90 px-2.5 py-1 rounded-md border border-emerald-200 shadow-2xs">
-                                  Tổng TT Thống Nhất:{" "}
-                                  <strong className="font-black text-emerald-900">
-                                    {fmt(groupTotalThongNhat)} đ
-                                  </strong>
-                                </span>
-                              </div>
-                            </div>
+                          <td colSpan={11} className="px-3 py-1.5 text-xs font-semibold text-slate-800">
+                            <span className="mr-1.5 text-slate-500">{isCollapsed ? "▸" : "▾"}</span>
+                            PYCVT: <span className="font-mono text-[#0F548C]">{groupKey}</span>
+                            <span className="ml-2 text-[11px] font-normal text-slate-500 tabular-nums">
+                              ({entries.length} mục)
+                            </span>
                           </td>
                         </tr>
                       )}
 
-                      {/* Vòng lặp các dòng vật tư bên trong nhóm */}
-                      {(!groupByPycvt || !isCollapsed) &&
-                        itemsInGroup.map((it, idxInGroup) => {
-                          const origIdx = items.indexOf(it);
-                          const itemId = it.id || origIdx + 1;
+                      {!isCollapsed &&
+                        entries.map(({ it, origIdx, itemId }) => {
                           const sl = parseFloat(it.so_luong) || 1;
-
-                          // Trình
                           const dgTrinh = parseFloat(it.don_gia_trinh) || 0;
-                          const ttTrinh =
-                            parseFloat(it.thanh_tien_trinh) || sl * dgTrinh;
-
-                          // Thống nhất
                           const dgTN = parseFloat(it.don_gia_thong_nhat) || 0;
-                          const ttTN =
-                            parseFloat(it.thanh_tien_thong_nhat) ||
-                            (dgTN > 0 ? sl * dgTN : 0);
-
-                          // % giảm
                           const hasTN = dgTN > 0;
-                          const pctGiam =
-                            hasTN && dgTrinh > 0
-                              ? ((dgTrinh - dgTN) / dgTrinh) * 100
-                              : null;
+                          const effectiveUnit = hasTN ? dgTN : dgTrinh;
+                          const effectiveTotal = hasTN
+                            ? parseFloat(it.thanh_tien_thong_nhat) || sl * dgTN
+                            : parseFloat(it.thanh_tien_trinh) || sl * dgTrinh;
 
-                          // Lowest quote & match info from auto-scan backend
-                          const itemMatch = quoteMatches[itemId] || {};
-                          const lowestPrice =
-                            itemMatch.lowest_price ||
-                            it.lowest_quote_price ||
-                            it.don_gia_nha_thau_thap_nhat ||
-                            it.don_gia_nhathau_min ||
-                            null;
-                          const lowestVendor =
-                            itemMatch.lowest_vendor ||
-                            it.lowest_quote_vendor ||
-                            it.ten_nha_thau_thap_nhat ||
-                            it.ten_nhathau_min ||
-                            "—";
-                          const noteCoSo =
-                            itemMatch.co_so_don_gia ||
-                            it.ghi_chu_co_so_don_gia ||
-                            it.co_so_thong_nhat ||
-                            it.danh_gia_ttd ||
-                            it.ghi_chu ||
-                            "—";
+                          const diffUnit = hasTN ? dgTN - dgTrinh : 0;
+                          const diffPct =
+                            hasTN && dgTrinh > 0 ? ((diffUnit / dgTrinh) * 100).toFixed(1) : "0.0";
 
-                          const isEven = idxInGroup % 2 === 0;
+                          const saved = isItemSaved(it, origIdx);
+                          const evStat = evidenceStatus[String(itemId)] || {};
+                          const isActiveRow = activeDrawerItemId === itemId;
                           const isRunningThis = runningItemIds.has(itemId);
+                          const timeDelta =
+                            hasTN && diffUnit < 0 ? extractEvidenceDateDelta(it) : null;
+
+                          const rowBg = isActiveRow
+                            ? "bg-[#EFF6FC]/80"
+                            : "bg-white hover:bg-slate-50/90";
+                          const stickyBg = isActiveRow
+                            ? "bg-[#E8F2FC]"
+                            : "bg-white group-hover:bg-slate-50";
 
                           return (
                             <tr
-                              key={idxInGroup}
-                              className={`group transition hover:bg-teal-50/60 ${isEven ? "bg-white" : "bg-slate-50/30"}`}
+                              key={itemId}
+                              onClick={() => setActiveDrawerItemId(itemId)}
+                              className={`group h-12 transition-colors cursor-pointer ${rowBg}`}
                             >
-                              {/* Common Sticky Left 1..3 */}
-                              <td className="py-2.5 px-2 text-center font-mono text-slate-500 sticky left-0 bg-inherit group-hover:bg-teal-50 border-r border-slate-200 font-medium">
+                              {/* STT */}
+                              <td
+                                className={`sticky left-0 z-10 ${stickyBg} px-2 text-center font-medium text-slate-400 tabular-nums border-r border-slate-100`}
+                              >
                                 {it.stt || origIdx + 1}
                               </td>
-                              <td className="py-2.5 px-2 text-center font-mono text-slate-700 sticky left-10 bg-inherit group-hover:bg-teal-50 border-r border-slate-200 text-[11px] font-semibold">
-                                {it.pycvt || "—"}
-                              </td>
-                              <td className="py-2.5 px-3 font-semibold text-slate-900 sticky left-[136px] bg-inherit group-hover:bg-teal-50 border-r border-slate-200 shadow-sm">
+
+                              {/* Mã ERP + PYCVT phụ */}
+                              <td
+                                className={`sticky left-11 z-10 ${stickyBg} px-2.5 border-r border-slate-200/80 sticky-left-shadow`}
+                              >
                                 <div
-                                  className="line-clamp-2"
-                                  title={it.ten_vt_goc || it.ten_vt}
+                                  className="font-mono text-[11px] font-medium text-slate-700 truncate max-w-[104px]"
+                                  title={it.ma_vt || "Chưa có mã ERP"}
                                 >
-                                  {it.ten_vt_goc || it.ten_vt || ""}
+                                  {it.ma_vt || "—"}
+                                </div>
+                                {it.pycvt && (
+                                  <div
+                                    className="font-mono text-[10px] text-slate-400 truncate max-w-[104px]"
+                                    title={`PYCVT: ${it.pycvt}`}
+                                  >
+                                    {it.pycvt}
+                                  </div>
+                                )}
+                              </td>
+
+                              {/* Tên vật tư & Quy cách KT (2 dòng gọn) */}
+                              <td
+                                className="px-3 py-1.5 border-r border-slate-100 max-w-[360px]"
+                                title={`${it.ten_vt || ""}${it.thong_so_kt ? ` — ${it.thong_so_kt}` : ""}`}
+                              >
+                                <div className="font-medium text-slate-900 truncate leading-tight">
+                                  {it.ten_vt || "—"}
+                                </div>
+                                <div className="text-[11px] text-slate-500 truncate mt-0.5 leading-tight">
+                                  {it.thong_so_kt || it.hang_sx || it.part_no || "Chưa có quy cách chi tiết"}
                                 </div>
                               </td>
 
-                              {/* Từ Khóa Tra Cứu Dùng Chung 5 Cơ Sở */}
-                              <td className="py-2.5 px-2 border-r border-slate-200 bg-purple-50/30 group-hover:bg-purple-50/60">
-                                <input
-                                  type="text"
-                                  value={
-                                    itemKeywords[itemId] ??
-                                    (it.search_keyword ||
-                                      extractDefaultKeyword(it))
-                                  }
-                                  onChange={(e) =>
-                                    handleKeywordChange(itemId, e.target.value)
-                                  }
-                                  className="w-full px-2 py-1 text-[11.5px] font-mono font-bold text-purple-950 bg-white border border-purple-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-purple-600 shadow-2xs"
-                                  placeholder="Nhập từ khóa tra cứu 5 khối..."
-                                  title="Từ khóa dùng chung để tra cứu liên hoàn cả 5 cơ sở chứng cứ"
-                                />
+                              {/* ĐVT */}
+                              <td className="px-2 text-center text-slate-600 border-r border-slate-100">
+                                {it.dvt || "—"}
                               </td>
 
-                              {/* Common Columns 4..9 */}
-                              <td className="py-2.5 px-3 text-slate-600 border-r border-slate-200 text-[11px]">
-                                <div
-                                  className="line-clamp-2"
-                                  title={it.thong_so_kt || it.part_no}
-                                >
-                                  {it.thong_so_kt || it.part_no || "—"}
-                                </div>
-                              </td>
-                              <td className="py-2.5 px-2 text-center border-r border-slate-200 text-slate-700">
-                                {it.dvt || "Cái"}
-                              </td>
-                              <td className="py-2.5 px-2 text-right font-mono font-bold text-slate-900 border-r border-slate-200">
+                              {/* SL */}
+                              <td className="px-2 text-right font-medium text-slate-800 tabular-nums border-r border-slate-100">
                                 {sl}
                               </td>
+
+                              {/* ĐG Trình */}
+                              <td className="px-3 text-right text-slate-600 tabular-nums border-r border-slate-100">
+                                {fmt(dgTrinh)}
+                              </td>
+
+                              {/* ĐG Thẩm định */}
+                              <td className="px-3 text-right border-r border-slate-100 bg-[#EFF6FC]/25">
+                                {hasTN ? (
+                                  <span className="font-semibold text-slate-900 tabular-nums">
+                                    {fmt(dgTN)}
+                                  </span>
+                                ) : (
+                                  <span className="text-[11px] text-slate-400 italic">Chưa TĐ</span>
+                                )}
+                              </td>
+
+                              {/* Thành tiền TĐ */}
+                              <td className="px-3 text-right font-semibold text-slate-800 tabular-nums border-r border-slate-100">
+                                {fmt(effectiveTotal)}
+                              </td>
+
+                              {/* Chênh lệch (%) */}
+                              <td className="px-2.5 text-right border-r border-slate-100 tabular-nums">
+                                {!hasTN ? (
+                                  <span className="text-slate-300">—</span>
+                                ) : diffUnit < 0 ? (
+                                  <span className="font-semibold text-emerald-600">{diffPct}%</span>
+                                ) : diffUnit > 0 ? (
+                                  <span className="font-semibold text-rose-600">+{diffPct}%</span>
+                                ) : (
+                                  <span className="text-slate-400">0.0%</span>
+                                )}
+                              </td>
+
+                              {/* Trạng thái & 5 nguồn đối chiếu (2 tầng micro gọn sạch) */}
+                              <td className="px-3 py-1 border-r border-slate-100">
+                                <div className="flex flex-col gap-1">
+                                  <div className="flex items-center gap-1.5">
+                                    {saved ? (
+                                      <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full text-[10.5px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/80">
+                                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                                        Đã lưu
+                                      </span>
+                                    ) : (
+                                      <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full text-[10.5px] font-medium bg-slate-100 text-slate-600 border border-slate-200">
+                                        <span className="w-1.5 h-1.5 rounded-full bg-slate-400" />
+                                        Chưa lưu
+                                      </span>
+                                    )}
+                                    {timeDelta?.isOver12Months && (
+                                      <span
+                                        className="px-1.5 py-0.2 rounded-full text-[10px] font-medium bg-amber-50 text-amber-700 border border-amber-200"
+                                        title={`Căn cứ thời gian: ${timeDelta.label}`}
+                                      >
+                                        &gt;12T
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <div className="flex items-center gap-1">
+                                    {EVIDENCE_PILLARS.map((p) => {
+                                      const active = Boolean(evStat[p.key]);
+                                      return (
+                                        <span
+                                          key={p.key}
+                                          title={`${p.title}: ${active ? "Đã có chứng cứ" : "Chưa có dữ liệu"}`}
+                                          className={`px-1.5 py-0 rounded text-[9.5px] font-semibold border ${
+                                            active
+                                              ? "bg-[#EFF6FC] text-[#0F548C] border-[#0F6CBD]/30"
+                                              : "bg-slate-50 text-slate-300 border-slate-200/60"
+                                          }`}
+                                        >
+                                          {p.label}
+                                        </span>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              </td>
+
+                              {/* Thao tác gọn 1 hàng (Sticky Right) */}
                               <td
-                                className="py-2.5 px-3 border-r border-slate-200 text-[11px] text-slate-600 truncate max-w-[112px]"
-                                title={it.hsx_xx}
+                                onClick={(e) => e.stopPropagation()}
+                                className={`sticky right-0 z-10 ${stickyBg} px-2 text-center border-l border-slate-200/80 sticky-right-shadow`}
                               >
-                                {it.hsx_xx || "—"}
-                              </td>
-                              <td className="py-2.5 px-3 text-center font-mono text-slate-800 border-r border-slate-200 text-[11px] font-semibold">
-                                {it.ma_vt || "—"}
-                              </td>
-                              <td className="py-2.5 px-3 text-right font-mono font-bold text-[#003366] border-r border-slate-200 bg-blue-50/20 group-hover:bg-teal-50">
-                                {fmt(dgTrinh)} đ
-                              </td>
+                                <div className="flex items-center justify-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setActiveDrawerItemId((prev) =>
+                                        prev === itemId ? null : itemId,
+                                      )
+                                    }
+                                    className={`h-7 px-2 rounded text-[11px] font-medium transition cursor-pointer ${
+                                      isActiveRow
+                                        ? "bg-[#0F6CBD] text-white"
+                                        : "text-slate-600 hover:text-[#0F6CBD] hover:bg-[#EFF6FC] border border-transparent hover:border-[#0F6CBD]/30"
+                                    }`}
+                                  >
+                                    Chi tiết
+                                  </button>
 
-                              {/* Conditional View Columns */}
-                              {viewMode === "savings" ? (
-                                (() => {
-                                  const basis = parseSavingsBasis(it, quoteMatches);
-                                  const savingVal =
-                                    hasTN && dgTrinh > dgTN
-                                      ? (dgTrinh - dgTN) * sl
-                                      : 0;
-                                  return (
-                                    <>
-                                      {/* Cột 10: Căn Cứ Giảm Giá (Bản Chất Nguồn) */}
-                                      <td className="py-2.5 px-3 border-r border-slate-200 bg-purple-50/15 text-[11.5px] align-top">
-                                        <div className="flex flex-col gap-1.5">
-                                          <div className="flex items-center gap-1.5 flex-wrap">
-                                            <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-extrabold border shadow-2xs ${basis.sourceBadgeColor}`}>
-                                              <span>{basis.sourceIcon}</span>
-                                              <span>{basis.sourceBadge}</span>
-                                            </span>
-                                            {basis.contractDetail && (
-                                              <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-700 border border-slate-200">
-                                                {basis.contractDetail}
-                                              </span>
-                                            )}
-                                          </div>
-
-                                          {/* Trích xuất nhận định bản chất căn cứ */}
-                                          <p className="text-slate-700 text-[11px] leading-snug line-clamp-2 italic" title={basis.danhGia || basis.coSo}>
-                                            "{basis.danhGia ? (basis.danhGia.split('\n')[0] || basis.danhGia.substring(0, 100)) : (basis.coSo || 'Tham chiếu theo dữ liệu đối soát')}"
-                                          </p>
-
-                                          <div className="flex items-center gap-2 mt-0.5">
-                                            <button
-                                              type="button"
-                                              onClick={() => handleOpenExistingAudit(it)}
-                                              className="inline-flex items-center gap-1 text-[10.5px] text-purple-700 hover:text-purple-950 font-bold hover:underline transition self-start cursor-pointer"
-                                            >
-                                              <FileText className="w-3 h-3 text-purple-600 shrink-0" />
-                                              <span>Xem nguồn đối soát</span>
-                                              <ExternalLink className="w-2.5 h-2.5 opacity-70 shrink-0" />
-                                            </button>
-                                          </div>
-                                        </div>
-                                      </td>
-
-                                      {/* Cột 11: Thời Gian Căn Cứ & Hiệu Lực */}
-                                      <td className="py-2.5 px-3 border-r border-slate-200 bg-amber-50/15 text-[11px] align-top">
-                                        <div className="flex flex-col gap-1.5">
-                                          {basis.rawDate ? (
-                                            <div className="flex items-center gap-1 font-mono font-bold text-slate-800 text-[11.5px]">
-                                              <Calendar className="w-3.5 h-3.5 text-amber-700 shrink-0" />
-                                              <span>{basis.rawDate}</span>
-                                            </div>
-                                          ) : (
-                                            <span className="text-slate-400 italic text-[10.5px]">Chưa rõ ngày ký</span>
-                                          )}
-
-                                          {basis.rawDate && (
-                                            <div>
-                                              {basis.timeDelta.months <= 12 ? (
-                                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-900 border border-emerald-300 shadow-2xs">
-                                                  <ShieldCheck className="w-3 h-3 text-emerald-700 shrink-0" />
-                                                  Trong hạn 12T ({basis.timeDelta.months} th)
-                                                </span>
-                                              ) : basis.timeDelta.months <= 24 ? (
-                                                <div className="flex flex-col gap-0.5">
-                                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300 shadow-2xs">
-                                                    <Clock className="w-3 h-3 text-amber-700 shrink-0" />
-                                                    Quá 12T ({basis.timeDelta.months} th - {basis.timeDelta.years} năm)
-                                                  </span>
-                                                  <span className="text-[9.5px] text-amber-700 italic">⚠️ Lưu ý trượt giá</span>
-                                                </div>
-                                              ) : (
-                                                <div className="flex flex-col gap-0.5">
-                                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-extrabold bg-rose-100 text-rose-900 border border-rose-300 shadow-2xs">
-                                                    <ShieldAlert className="w-3 h-3 text-rose-700 shrink-0" />
-                                                    Cũ &gt; 2 năm ({basis.timeDelta.years} năm)
-                                                  </span>
-                                                  <span className="text-[9.5px] text-rose-700 font-semibold italic">🔴 Cân nhắc trượt giá</span>
-                                                </div>
-                                              )}
-                                            </div>
-                                          )}
-                                        </div>
-                                      </td>
-
-                                      {/* Cột 12: ĐG Duyệt */}
-                                      <td className="py-2.5 px-3 text-right font-mono font-bold text-emerald-950 border-r border-slate-200 bg-emerald-50/20">
-                                        <div className="flex flex-col items-end">
-                                          {hasTN ? (
-                                            <>
-                                              <span className="text-[12.5px] text-emerald-950 font-black">
-                                                {fmt(dgTN)} đ
-                                              </span>
-                                              <span className="text-[10px] text-slate-500 font-normal">
-                                                TT: {fmt(ttTN)} đ
-                                              </span>
-                                            </>
-                                          ) : (
-                                            <span className="text-slate-400 text-[11px] italic">
-                                              Chưa TĐ
-                                            </span>
-                                          )}
-                                        </div>
-                                      </td>
-
-                                      {/* Cột 13: Tiền Tiết Kiệm */}
-                                      <td className="py-2.5 px-3 text-right font-mono border-r border-slate-200 bg-emerald-100/40">
-                                        <div className="flex flex-col items-end gap-1">
-                                          {!hasTN ? (
-                                            <span className="text-slate-400 text-[12px] italic">
-                                              —
-                                            </span>
-                                          ) : savingVal > 0 ? (
-                                            <>
-                                              <span className="text-[13px] font-black text-emerald-800 tracking-tight">
-                                                -{fmt(savingVal)} đ
-                                              </span>
-                                              {pctGiam !== null && (
-                                                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-black bg-emerald-700 text-white shadow-2xs">
-                                                  <TrendingDown className="w-2.5 h-2.5" />
-                                                  -{pctGiam.toFixed(1)}%
-                                                </span>
-                                              )}
-                                            </>
-                                          ) : (
-                                            <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10.5px] font-bold bg-slate-100 text-slate-600 border border-slate-200">
-                                              0 đ (Giữ giá)
-                                            </span>
-                                          )}
-                                        </div>
-                                      </td>
-                                    </>
-                                  );
-                                })()
-                              ) : viewMode === "standard" ? (
-                                <>
-                                  <td className="py-2.5 px-3 text-right font-mono font-extrabold text-[#003366] border-r border-slate-200 bg-blue-50/10 group-hover:bg-teal-50">
-                                    {fmt(ttTrinh)} đ
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right font-mono font-bold border-r border-slate-200 bg-emerald-50/20 group-hover:bg-teal-50">
-                                    {hasTN ? (
-                                      <span className="text-emerald-900">
-                                        {fmt(dgTN)} đ
-                                      </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRun5Pillars(itemId, true)}
+                                    disabled={isRunningThis}
+                                    title="Tra nhanh 5 cơ sở cho mục này"
+                                    className="w-7 h-7 rounded flex items-center justify-center text-slate-500 hover:text-[#0F6CBD] hover:bg-[#EFF6FC] transition disabled:opacity-50 cursor-pointer"
+                                  >
+                                    {isRunningThis ? (
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0F6CBD]" />
                                     ) : (
-                                      <span className="text-slate-300 text-[11px] italic">
-                                        Chưa TĐ
-                                      </span>
+                                      <Zap className="w-3.5 h-3.5" />
                                     )}
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right font-mono font-extrabold border-r border-slate-200 bg-emerald-50/10 group-hover:bg-teal-50">
-                                    {hasTN ? (
-                                      <span className="text-emerald-900">
-                                        {fmt(ttTN)} đ
-                                      </span>
-                                    ) : (
-                                      <span className="text-slate-300 text-[11px] italic">
-                                        —
-                                      </span>
-                                    )}
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right font-mono font-bold border-r border-slate-200 bg-amber-50/20 group-hover:bg-teal-50">
-                                    {pctGiam === null ? (
-                                      <span className="text-slate-300 text-[11px]">
-                                        —
-                                      </span>
-                                    ) : pctGiam > 0 ? (
-                                      <span className="text-emerald-700">
-                                        -{pctGiam.toFixed(1)}%
-                                      </span>
-                                    ) : pctGiam < 0 ? (
-                                      <span className="text-red-600">
-                                        +{Math.abs(pctGiam).toFixed(1)}%
-                                      </span>
-                                    ) : (
-                                      <span className="text-slate-500">0%</span>
-                                    )}
-                                  </td>
-                                </>
-                              ) : (
-                                <>
-                                  {/* View 1: Ghi chú cơ sở đơn giá */}
-                                  <td className="py-2.5 px-3 border-r border-slate-200 bg-amber-50/10 text-slate-700 text-[11px]">
-                                    <div
-                                      className="line-clamp-2"
-                                      title={noteCoSo}
-                                    >
-                                      {noteCoSo}
-                                    </div>
-                                  </td>
-
-                                  {/* View 1: Đơn giá nhà thầu thấp nhất */}
-                                  <td className="py-2.5 px-3 text-right font-mono font-extrabold border-r border-slate-200 bg-purple-50/20 text-purple-900">
-                                    {lowestPrice ? (
-                                      <span className="text-purple-900 font-bold">
-                                        {fmt(lowestPrice)} đ
-                                      </span>
-                                    ) : (
-                                      <span className="text-slate-300 text-[11px] italic">
-                                        —
-                                      </span>
-                                    )}
-                                  </td>
-
-                                  {/* View 1: Tên Nhà thầu thấp nhất */}
-                                  <td className="py-2.5 px-3 border-r border-slate-200 bg-purple-50/10 text-purple-900 font-semibold text-[11px]">
-                                    <div
-                                      className="truncate max-w-[180px]"
-                                      title={lowestVendor}
-                                    >
-                                      {lowestVendor}
-                                    </div>
-                                  </td>
-
-                                  {/* View 1: Ý kiến thẩm định */}
-                                  <td className="py-2.5 px-3 border-r border-slate-200 bg-teal-50/15 text-[11px] align-top max-w-[320px]">
-                                    <div className="flex flex-col gap-1">
-                                      <div className="flex items-center gap-1.5 flex-wrap">
-                                        {hasTN ? (
-                                          pctGiam > 0 ? (
-                                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-extrabold bg-emerald-100 text-emerald-800 border border-emerald-300 shadow-2xs">
-                                              <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
-                                              Đề xuất giảm -{pctGiam.toFixed(1)}
-                                              %
-                                            </span>
-                                          ) : pctGiam === 0 ? (
-                                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-extrabold bg-blue-100 text-blue-800 border border-blue-300 shadow-2xs">
-                                              <CheckCircle2 className="w-3 h-3 text-blue-600 shrink-0" />
-                                              Giữ giá trình ({fmt(dgTrinh)} đ)
-                                            </span>
-                                          ) : (
-                                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-extrabold bg-amber-100 text-amber-800 border border-amber-300 shadow-2xs">
-                                              <AlertCircle className="w-3 h-3 text-amber-600 shrink-0" />
-                                              Tăng +
-                                              {Math.abs(pctGiam).toFixed(1)}%
-                                            </span>
-                                          )
-                                        ) : (
-                                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-100 text-slate-600 border border-slate-200">
-                                            <Clock className="w-3 h-3 text-slate-400 shrink-0" />
-                                            Đang thu thập chứng cứ
-                                          </span>
-                                        )}
-                                      </div>
-
-                                      {(() => {
-                                        const opinion = getAppraisalOpinion(
-                                          it,
-                                          dgTrinh,
-                                          dgTN,
-                                          pctGiam,
-                                        );
-                                        return (
-                                          <>
-                                            <p
-                                              className="text-slate-800 leading-snug line-clamp-2 font-medium"
-                                              title={
-                                                opinion.fullText ||
-                                                opinion.briefText
-                                              }
-                                            >
-                                              {opinion.briefText}
-                                            </p>
-                                            <button
-                                              type="button"
-                                              onClick={() =>
-                                                handleOpenExistingAudit(it)
-                                              }
-                                              className="inline-flex items-center gap-1 text-[10.5px] text-teal-700 hover:text-teal-950 font-bold hover:underline transition self-start cursor-pointer mt-0.5 group/rep"
-                                            >
-                                              <FileText className="w-3 h-3 text-teal-600 shrink-0" />
-                                              <span>
-                                                Chi tiết xin xem báo cáo
-                                              </span>
-                                              <ExternalLink className="w-2.5 h-2.5 opacity-70 shrink-0" />
-                                            </button>
-                                          </>
-                                        );
-                                      })()}
-                                    </div>
-                                  </td>
-                                </>
-                              )}
-
-                              {/* Action — Sticky Right */}
-                              <td className="py-2.5 px-2 text-center sticky right-0 bg-white group-hover:bg-teal-50 border-l border-slate-200 shadow-sm">
-                                <div className="flex flex-col items-center gap-1.5">
-                                  {viewMode === "savings" ? (
-                                    <>
-                                      <button
-                                        onClick={() => handleRun5Pillars(itemId, true, true)}
-                                        disabled={isRunningThis}
-                                        title="Quét lại 5 cơ sở cho riêng vật tư này (vượt qua bộ nhớ đệm)"
-                                        className="w-full px-2 py-1 bg-purple-700 hover:bg-purple-800 disabled:opacity-50 text-white rounded-lg text-[10px] font-extrabold transition shadow-2xs flex items-center justify-center gap-1 cursor-pointer"
-                                      >
-                                        {isRunningThis ? (
-                                          <>
-                                            <Loader2 className="w-3 h-3 animate-spin text-purple-200" />
-                                            <span>Đang quét...</span>
-                                          </>
-                                        ) : (
-                                          <>
-                                            <RotateCcw className="w-3 h-3 text-purple-200" />
-                                            <span>Quét Lại</span>
-                                          </>
-                                        )}
-                                      </button>
-
-                                      <button
-                                        onClick={() => handleKeepTrinhPrice(it, origIdx)}
-                                        title="Hủy giảm giá, xác nhận giữ nguyên đơn giá trình cho vật tư này"
-                                        className="w-full px-2 py-1 bg-amber-50 hover:bg-amber-100 text-amber-900 rounded-lg text-[10px] font-bold transition border border-amber-300 shadow-2xs flex items-center justify-center gap-1 cursor-pointer"
-                                      >
-                                        <MinusCircle className="w-3 h-3 text-amber-700" />
-                                        <span>Giữ Giá Trình</span>
-                                      </button>
-
-                                      <div className="flex items-center gap-1 w-full">
-                                        <button
-                                          onClick={() => handleOpenExistingAudit(it)}
-                                          className="flex-1 px-1.5 py-0.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 rounded text-[9.5px] font-bold transition border border-emerald-300"
-                                        >
-                                          Báo Cáo
-                                        </button>
-                                        <button
-                                          onClick={() => onSelectInspectorItem(origIdx)}
-                                          className="flex-1 px-1.5 py-0.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded text-[9.5px] font-bold transition border border-slate-300"
-                                        >
-                                          Soi
-                                        </button>
-                                      </div>
-                                    </>
-                                  ) : (
-                                    <>
-                                      {isItemSaved(it, origIdx) ? (
-                                        <span className="w-full text-center py-0.5 bg-emerald-100 text-emerald-900 rounded text-[9.5px] font-bold border border-emerald-300 flex items-center justify-center gap-1 shadow-2xs">
-                                          <CheckCircle2 className="w-3 h-3 text-emerald-700" />{" "}
-                                          Đã Lưu CSDL
-                                        </span>
-                                      ) : (
-                                        <span className="w-full text-center py-0.5 bg-slate-100 text-slate-500 rounded text-[9.5px] font-semibold border border-slate-200 flex items-center justify-center gap-1">
-                                          <Clock className="w-3 h-3 text-slate-400" />{" "}
-                                          Chưa Lưu CSDL
-                                        </span>
-                                      )}
-
-                                      <button
-                                        onClick={() =>
-                                          handleRun5Pillars(itemId, true)
-                                        }
-                                        disabled={isRunningThis}
-                                        className="w-full px-2 py-1 bg-purple-700 hover:bg-purple-800 disabled:opacity-50 text-white rounded-lg text-[10.5px] font-extrabold transition shadow-2xs flex items-center justify-center gap-1 cursor-pointer"
-                                      >
-                                        {isRunningThis ? (
-                                          <>
-                                            <Loader2 className="w-3 h-3 animate-spin text-purple-200" />
-                                            <span>Đang tra...</span>
-                                          </>
-                                        ) : (
-                                          <>
-                                            <Zap className="w-3 h-3 text-amber-300 fill-amber-300" />
-                                            <span>⚡ Tra 5 Cơ Sở</span>
-                                          </>
-                                        )}
-                                      </button>
-
-                                      <div className="flex items-center gap-1 w-full">
-                                        {hasTN && (
-                                          <button
-                                            onClick={() =>
-                                              handleOpenExistingAudit(it)
-                                            }
-                                            className="flex-1 px-1.5 py-0.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 rounded text-[9.5px] font-bold transition border border-emerald-300"
-                                          >
-                                            Báo Cáo
-                                          </button>
-                                        )}
-                                        <button
-                                          onClick={() =>
-                                            onSelectInspectorItem(origIdx)
-                                          }
-                                          className="flex-1 px-1.5 py-0.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded text-[9.5px] font-bold transition border border-slate-300"
-                                        >
-                                          Soi Chi Tiết
-                                        </button>
-                                      </div>
-
-                                      {hasTN && (
-                                        <button
-                                          onClick={() => handleExportPdf(itemId)}
-                                          className="w-full px-1.5 py-0.5 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded text-[9.5px] font-bold transition border border-rose-300 flex items-center justify-center gap-1"
-                                        >
-                                          <FileDown className="w-3 h-3 text-rose-600" />{" "}
-                                          Xuất PDF 2 Trang
-                                        </button>
-                                      )}
-                                    </>
-                                  )}
+                                  </button>
                                 </div>
                               </td>
                             </tr>
@@ -2241,6 +1293,26 @@ export default function GridMatrixView({ onSelectInspectorItem, onNavigateToRedu
             </tbody>
           </table>
         </div>
+
+        {/* Interactive Slide-Out Detail Drawer (460px bên phải) */}
+        {activeDrawerEntry && (
+          <ItemDetailDrawer
+            item={activeDrawerEntry.item}
+            origIdx={activeDrawerEntry.origIdx}
+            isSaved={isItemSaved(activeDrawerEntry.item, activeDrawerEntry.origIdx)}
+            keyword={itemKeywords[activeDrawerEntry.itemId] || ""}
+            isRunning={runningItemIds.has(activeDrawerEntry.itemId)}
+            onClose={() => setActiveDrawerItemId(null)}
+            onNavigate={handleNavigateDrawer}
+            onKeywordChange={handleKeywordChange}
+            onApplyPrice={handleApplyPrice}
+            onKeepTrinhPrice={handleKeepTrinhPrice}
+            onRun5Pillars={handleRun5Pillars}
+            onOpenAuditModal={handleOpenExistingAudit}
+            onOpenInspector={onSelectInspectorItem}
+            onExportPdf={handleExportPdf}
+          />
+        )}
       </div>
 
       {/* Modal Minh Bạch Hóa Tiến Trình & Báo Cáo 5 Cơ Sở */}
@@ -2263,13 +1335,10 @@ export default function GridMatrixView({ onSelectInspectorItem, onNavigateToRedu
         onItemUpdated={(updatedItem) => {
           if (!updatedItem) return;
           const targetId = updatedItem.id;
-          setItems((prev) =>
-            prev.map((it, idx) =>
-              it.id === targetId || idx + 1 === targetId
-                ? { ...it, ...updatedItem }
-                : it,
-            ),
+          const nextItems = items.map((it, idx) =>
+            it.id === targetId || idx + 1 === targetId ? { ...it, ...updatedItem } : it,
           );
+          persistUpdatedItems(nextItems);
           setAuditModal((prev) => {
             const isMatch =
               prev.item?.id === targetId || prev.auditData?.item_id === targetId;
@@ -2281,84 +1350,12 @@ export default function GridMatrixView({ onSelectInspectorItem, onNavigateToRedu
                 ...prev.auditData,
                 don_gia_thong_nhat: updatedItem.don_gia_thong_nhat,
                 co_so_thong_nhat: updatedItem.co_so_thong_nhat,
-                result: {
-                  ...(prev.auditData?.result || {}),
-                  ...updatedItem,
-                },
+                result: { ...(prev.auditData?.result || {}), ...updatedItem },
               },
             };
           });
-
-          // Sync ngầm dossier xuống server
-          (async () => {
-            try {
-              const res = await fetch("/api/dossier");
-              if (res.ok) {
-                const dData = await res.json();
-                dData.items = (dData.items || []).map((it, idx) =>
-                  it.id === targetId || idx + 1 === targetId
-                    ? { ...it, ...updatedItem }
-                    : it,
-                );
-                await fetch("/api/dossier", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify(dData),
-                });
-              }
-            } catch (err) {
-              console.error("Lỗi sync dossier:", err);
-            }
-          })();
         }}
       />
-    </div>
-  );
-}
-
-// ── Stat Card ─────────────────────────────────────────────────────────────────
-function StatCard({ label, value, color, sub, progress, onClick, active, activeBadge }) {
-  const colors = {
-    slate: "border-slate-200 text-slate-800",
-    teal: "border-teal-300 text-teal-900 bg-teal-50/40",
-    blue: "border-blue-200 text-[#003366]",
-    emerald: "border-emerald-200 text-emerald-700",
-    purple: "border-purple-200 text-purple-700",
-  };
-  return (
-    <div
-      onClick={onClick}
-      className={`bg-white p-3.5 rounded-xl border shadow-sm transition relative select-none ${colors[color] || colors.slate} ${
-        onClick ? "cursor-pointer hover:shadow-md hover:scale-[1.01]" : ""
-      } ${active ? "ring-2 ring-purple-600 shadow-md bg-purple-50/50" : ""}`}
-    >
-      <div className="flex items-center justify-between gap-1">
-        <span className="text-[10px] text-slate-500 font-semibold uppercase tracking-wider block">
-          {label}
-        </span>
-        {activeBadge && (
-          <span className="text-[9.5px] px-1.5 py-0.2 rounded font-extrabold bg-purple-600 text-white shadow-2xs">
-            {activeBadge}
-          </span>
-        )}
-      </div>
-      <p className="text-lg font-extrabold font-mono mt-0.5">{value}</p>
-      {sub && (
-        <p
-          className="text-[10px] text-slate-500 mt-0.5 font-medium truncate"
-          title={sub}
-        >
-          {sub}
-        </p>
-      )}
-      {progress !== undefined && (
-        <div className="w-full bg-slate-200/80 rounded-full h-1.5 mt-2 overflow-hidden">
-          <div
-            className="bg-teal-600 h-full rounded-full transition-all duration-500"
-            style={{ width: `${Math.min(100, Math.max(0, progress))}%` }}
-          />
-        </div>
-      )}
     </div>
   );
 }

@@ -20,6 +20,7 @@ from services import ErpService, ImisService, MscService, QuoteService
 from storage import default_repo, read_json_safe, write_json_atomic
 import imis_core
 import msc_matcher
+import msc_webview_auth
 import quote_matcher
 
 pillar_bp = Blueprint("pillar_bp", __name__)
@@ -362,36 +363,102 @@ def api_search_imis():
 # KHỐI 4: MUA SẮM CÔNG E-GP
 # ==============================================================================
 
-@pillar_bp.route("/api/msc/update-curl", methods=["POST"])
-def api_msc_update_curl():
-    """Cập nhật phiên Mua Sắm Công bằng chuỗi cURL dán từ Chrome DevTools."""
+@pillar_bp.route("/api/msc/update-bearer", methods=["POST"])
+def api_msc_update_bearer():
+    """Cập nhật trực tiếp Bearer Token (JWT) cho phiên Mua Sắm Công."""
     req = request.get_json() or {}
-    curl_str = req.get("curl_command", "").strip()
-    sess, err = msc_matcher.parse_curl_command(curl_str)
+    bearer_token = (req.get("bearer_token") or req.get("token") or "").strip()
+    cookie_str = (req.get("cookie") or "").strip()
+    max_age_hours = req.get("max_age_hours", 0)
+
+    sess, err = msc_matcher.build_bearer_session(
+        bearer_token=bearer_token,
+        cookie_str=cookie_str,
+        max_age_hours=max_age_hours,
+        auth_mode="bearer",
+    )
     if err:
-        return jsonify({"success": False, "message": err}), 400
+        return jsonify({"success": False, "active": False, "message": err}), 400
 
     test_res = msc_matcher.test_msc_connection(sess)
     if test_res.get("active"):
         msc_matcher.save_msc_session(sess)
         return jsonify({
             "success": True,
-            "active": True,
-            "message": test_res.get("message", "Đã kích hoạt phiên Mua Sắm Công thành công (200 OK)!"),
-            "created_at": sess.get("created_at"),
-            "age_str": test_res.get("age_str", "")
+            **test_res,
+        })
+    return jsonify({
+        "success": False,
+        **test_res,
+    }), 400
+
+
+@pillar_bp.route("/api/msc/webview-login", methods=["POST"])
+def api_msc_webview_login():
+    """Mở cửa sổ trình duyệt (WebView) để người dùng tự nhập ID, Pass, reCAPTCHA & OTP lấy Bearer."""
+    req = request.get_json(silent=True) or {}
+    max_age_hours = req.get("max_age_hours", 0)
+    timeout_seconds = req.get("timeout_seconds", 300)
+    res = msc_webview_auth.start_webview_login(
+        max_age_hours=max_age_hours,
+        timeout_seconds=timeout_seconds,
+    )
+    return jsonify(res)
+
+
+@pillar_bp.route("/api/msc/webview-login/status", methods=["GET"])
+def api_msc_webview_login_status():
+    """Theo dõi trạng thái cửa sổ WebView đăng nhập Mua Sắm Công."""
+    return jsonify(msc_webview_auth.get_webview_login_status())
+
+
+@pillar_bp.route("/api/msc/webview-login/cancel", methods=["POST"])
+def api_msc_webview_login_cancel():
+    """Hủy và đóng cửa sổ WebView đăng nhập Mua Sắm Công."""
+    return jsonify(msc_webview_auth.cancel_webview_login())
+
+
+@pillar_bp.route("/api/msc/settings", methods=["POST"])
+def api_msc_update_settings():
+    """Cập nhật cấu hình thời hạn phiên Bearer (max_age_hours)."""
+    req = request.get_json() or {}
+    max_age_hours = req.get("max_age_hours", 0)
+    msc_matcher.update_session_max_age(max_age_hours)
+    return jsonify({"success": True, **msc_matcher.test_msc_connection()})
+
+
+@pillar_bp.route("/api/msc/update-curl", methods=["POST"])
+def api_msc_update_curl():
+    """Cập nhật phiên Mua Sắm Công bằng chuỗi cURL dán từ Chrome DevTools."""
+    req = request.get_json() or {}
+    curl_str = req.get("curl_command", "").strip()
+    max_age_hours = req.get("max_age_hours", 0)
+    sess, err = msc_matcher.parse_curl_command(curl_str)
+    if err:
+        return jsonify({"success": False, "message": err}), 400
+
+    try:
+        sess["max_age_hours"] = max(0.0, float(max_age_hours or 0))
+    except Exception:
+        sess["max_age_hours"] = 0.0
+
+    test_res = msc_matcher.test_msc_connection(sess)
+    if test_res.get("active"):
+        msc_matcher.save_msc_session(sess)
+        return jsonify({
+            "success": True,
+            **test_res,
         })
     else:
         return jsonify({
             "success": False,
-            "active": False,
-            "message": test_res.get("message", "Kết nối Mua Sắm Công không thành công. Vui lòng kiểm tra lại cURL!")
+            **test_res,
         }), 400
 
 
 @pillar_bp.route("/api/msc/status", methods=["GET"])
 def api_msc_status():
-    """Kiểm tra trạng thái kết nối tới Cổng Mua Sắm Công."""
+    """Kiểm tra trạng thái kết nối & hiệu lực Bearer Token tới Cổng Mua Sắm Công."""
     return jsonify(msc_matcher.test_msc_connection())
 
 
@@ -399,7 +466,7 @@ def api_msc_status():
 @pillar_bp.route("/api/msc/search-item", methods=["POST"])
 @pillar_bp.route("/api/muasamcong/search", methods=["POST"])
 def api_msc_search():
-    """Tra cứu đơn giá trúng thầu Mua Sắm Công cho 1 mục vật tư."""
+    """Tra cứu đơn giá trúng thầu Mua Sắm Công cho 1 mục vật tư (yêu cầu Bearer hợp lệ)."""
     req = request.get_json() or {}
     keyword = req.get("keyword", "").strip()
     item = req.get("item", {})
@@ -412,13 +479,23 @@ def api_msc_search():
         page_number=page_num,
         page_size=page_sz,
     )
+    ev_dict = evidence.to_dict()
+
+    if ev_dict.get("need_login") or ev_dict.get("auth_expired"):
+        return jsonify({
+            "success": False,
+            "need_login": True,
+            "auth_expired": True,
+            "message": ev_dict.get("error_message") or ev_dict.get("summary_text") or "Phiên đăng nhập Mua Sắm Công đã hết hạn. Vui lòng đăng nhập lại!",
+            "analysis": ev_dict,
+        }), 401
 
     # Tự động lưu chứng cứ vào file nếu có item_id
     item_id = item.get("id")
     if item_id:
         default_repo.save_item_evidence(item_id, "muasamcong", evidence)
 
-    return jsonify({"success": True, "analysis": evidence.to_dict()})
+    return jsonify({"success": True, "analysis": ev_dict})
 
 
 @pillar_bp.route("/api/search-item-sources", methods=["POST"])

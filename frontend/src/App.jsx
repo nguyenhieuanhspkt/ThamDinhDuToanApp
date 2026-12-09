@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import HeaderNav from './components/HeaderNav.jsx';
+import StatusBar from './components/StatusBar.jsx';
 import QuotesWorkspace from './components/workspace/QuotesWorkspace.jsx';
 import GridMatrixView from './components/grid/GridMatrixView.jsx';
 import ReducedAuditView from './components/grid/ReducedAuditView.jsx';
@@ -31,6 +32,7 @@ export default function App() {
   const [activeProjectId, setActiveProjectId] = useState('ThamDinhDot8_lân2.json');
   const [inspectorPillar, setInspectorPillar] = useState('quotes');
   const [dossierName, setDossierName] = useState('Gói 308 - Mua sắm vật tư SCTX đợt 8 năm 2026');
+  const [dossierStats, setDossierStats] = useState({ totalItems: 0, approvedCount: 0, totalSavings: 0 });
   const [refreshKey, setRefreshKey] = useState(0);
   const [folderPath, setFolderPath] = useState(
     'D:\\OneDrive_Hieuna\\OneDrive - EVN\\Tổ Thẩm định\\Năm 2026\\Thẩm định 308_hieuna\\Các Báo giá gửi Thẩm định'
@@ -43,6 +45,19 @@ export default function App() {
       if (data && data.dossier_name) {
         setDossierName(data.dossier_name);
       }
+      const items = Array.isArray(data?.items) ? data.items : [];
+      const approvedCount = items.filter((it) => Number(it.don_gia_thong_nhat || 0) > 0).length;
+      const totalSavings = items.reduce((acc, it) => {
+        const dgThongNhat = Number(it.don_gia_thong_nhat || 0);
+        if (dgThongNhat <= 0) return acc;
+        const g = Number(it.gia_tri_giam || 0);
+        return acc + (g > 0 ? g : 0);
+      }, 0);
+      setDossierStats({
+        totalItems: items.length,
+        approvedCount,
+        totalSavings,
+      });
     } catch (e) {
       console.error("Lỗi nạp dự án hiện tại:", e);
     }
@@ -68,11 +83,19 @@ export default function App() {
     }
   };
 
+  const prevMscActiveRef = React.useRef(null);
+
   const fetchMscStatus = async () => {
     try {
       const res = await fetch('/api/msc/status');
       const data = await res.json();
       setMscStatus(data);
+      // Nếu đang hoạt động mà hết hạn giữa phiên -> tự nhắc và mở hộp thoại đăng nhập WebView
+      if (prevMscActiveRef.current === true && data && (data.need_login || data.auth_expired || !data.active)) {
+        toast.error(data.message || 'Bearer Token Mua Sắm Công đã hết hạn. Vui lòng đăng nhập lại bằng ID, Mật khẩu và OTP!');
+        setIsMscConfigOpen(true);
+      }
+      prevMscActiveRef.current = Boolean(data?.active);
     } catch (e) {
       console.error("Lỗi kiểm tra Mua Sắm Công:", e);
     }
@@ -83,7 +106,13 @@ export default function App() {
     fetchErpStatus();
     fetchImisStatus();
     fetchMscStatus();
+    const mscTimer = setInterval(fetchMscStatus, 5 * 60 * 1000);
+    return () => clearInterval(mscTimer);
   }, []);
+
+  useEffect(() => {
+    fetchActiveProject();
+  }, [refreshKey]);
 
   const handleSelectInspectorItem = (idx, pillar = 'quotes') => {
     setInspectorIndex(idx);
@@ -182,35 +211,34 @@ export default function App() {
 
       {/* Top Startup Warning Banner for Unconfigured ERP DB */}
       {isErpMissing && !dismissBanner && (
-        <div className="bg-amber-600 text-white px-5 py-2 shrink-0 shadow-md flex items-center justify-between text-xs font-semibold z-20">
+        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-1.5 shrink-0 flex items-center justify-between text-xs z-20">
           <div className="flex items-center gap-2">
-            <AlertTriangle className="w-4 h-4 text-amber-200 shrink-0 animate-bounce" />
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
             <span>
-              <strong>Cảnh báo CSDL lịch sử mua sắm ERP:</strong> Hệ thống chưa phát hiện hoặc chưa cấu hình CSDL ERP Vĩnh Tân 4. 
-              Vui lòng thiết lập file Excel & ánh xạ 13 cột để sẵn sàng căn cứ thẩm định.
+              <strong>CSDL lịch sử ERP chưa được cấu hình:</strong> Thiết lập file Excel & ánh xạ 13 cột để bật đối chiếu ERP.
             </span>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2">
             <button
               onClick={() => setIsErpConfigOpen(true)}
-              className="bg-white text-amber-950 px-3 py-1 rounded-md font-bold shadow-xs hover:bg-amber-100 transition flex items-center gap-1"
+              className="bg-amber-600 text-white px-2.5 py-1 rounded-md font-semibold hover:bg-amber-700 transition flex items-center gap-1 cursor-pointer"
             >
-              <Database className="w-3.5 h-3.5 text-amber-700" /> Cấu Hình Ngay (Upload / Map 13 Cột)
+              <Database className="w-3 h-3" /> Cấu Hình Ngay
             </button>
             <button
               onClick={() => setDismissBanner(true)}
-              className="text-white/80 hover:text-white transition p-0.5"
+              className="text-amber-700/70 hover:text-amber-900 transition p-0.5 cursor-pointer"
               title="Đóng cảnh báo"
             >
-              <X className="w-4 h-4" />
+              <X className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
       )}
 
       {/* Main Full-Screen View Container */}
-      <main className="flex-1 flex overflow-hidden relative">
+      <main className="flex-1 flex overflow-hidden relative min-h-0">
         <ErrorBoundary key={activeView} title="Đã xảy ra sự cố khi hiển thị giao diện">
           {activeView === 'quotes' && (
             <QuotesWorkspace folderPath={folderPath} />
@@ -221,6 +249,7 @@ export default function App() {
               key={refreshKey}
               onSelectInspectorItem={handleSelectInspectorItem}
               onNavigateToReducedAudit={() => setActiveView('reduced-audit')}
+              onDataChanged={fetchActiveProject}
             />
           )}
 
@@ -247,6 +276,17 @@ export default function App() {
           )}
         </ErrorBoundary>
       </main>
+
+      {/* Bottom Desktop Status Bar (h-7) */}
+      <StatusBar
+        dossierStats={dossierStats}
+        erpStatus={erpStatus}
+        onOpenErpConfig={() => setIsErpConfigOpen(true)}
+        imisStatus={imisStatus}
+        onOpenImisConfig={() => setIsImisConfigOpen(true)}
+        mscStatus={mscStatus}
+        onOpenMscConfig={() => setIsMscConfigOpen(true)}
+      />
 
       {/* Project Manager Modal */}
       <ProjectManagerModal

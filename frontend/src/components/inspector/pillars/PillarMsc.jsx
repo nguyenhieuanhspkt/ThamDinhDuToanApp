@@ -121,6 +121,14 @@ export default function PillarMsc({
           }),
         });
         const resData = await res.json();
+        if (res.status === 401 || resData.need_login || resData.auth_expired) {
+          toast.error(
+            resData.message ||
+              "Phiên đăng nhập Mua Sắm Công đã hết hạn. Vui lòng đăng nhập lại bằng ID, Mật khẩu và OTP!",
+          );
+          if (onOpenMscConfig) onOpenMscConfig();
+          return;
+        }
         if (resData.success) {
           setMscResponse(resData);
           setPageNumber(pNum);
@@ -190,6 +198,14 @@ export default function PillarMsc({
             }),
           });
           const resData = await res.json();
+          if (res.status === 401 || resData.need_login || resData.auth_expired) {
+            toast.error(
+              resData.message ||
+                "Phiên đăng nhập Mua Sắm Công đã hết hạn. Vui lòng đăng nhập lại bằng ID, Mật khẩu và OTP!",
+            );
+            if (onOpenMscConfig) onOpenMscConfig();
+            return;
+          }
           const list = resData?.analysis?.items || resData?.items || [];
           if (list.length > 0) {
             let candidateList = list;
@@ -260,6 +276,14 @@ export default function PillarMsc({
             }),
           });
           const resData = await res.json();
+          if (res.status === 401 || resData.need_login || resData.auth_expired) {
+            toast.error(
+              resData.message ||
+                "Phiên đăng nhập Mua Sắm Công đã hết hạn. Vui lòng đăng nhập lại bằng ID, Mật khẩu và OTP!",
+            );
+            if (onOpenMscConfig) onOpenMscConfig();
+            return;
+          }
           const list = resData?.analysis?.items || resData?.items || [];
           if (list.length > 0) {
             let candidateList = list;
@@ -325,6 +349,14 @@ export default function PillarMsc({
             }),
           });
           const resData = await res.json();
+          if (res.status === 401 || resData.need_login || resData.auth_expired) {
+            toast.error(
+              resData.message ||
+                "Phiên đăng nhập Mua Sắm Công đã hết hạn. Vui lòng đăng nhập lại bằng ID, Mật khẩu và OTP!",
+            );
+            if (onOpenMscConfig) onOpenMscConfig();
+            return;
+          }
           const list = resData?.analysis?.items || resData?.items || [];
           if (list.length > 0) {
             let candidateList = list;
@@ -388,6 +420,14 @@ export default function PillarMsc({
             }),
           });
           const resData = await res.json();
+          if (res.status === 401 || resData.need_login || resData.auth_expired) {
+            toast.error(
+              resData.message ||
+                "Phiên đăng nhập Mua Sắm Công đã hết hạn. Vui lòng đăng nhập lại bằng ID, Mật khẩu và OTP!",
+            );
+            if (onOpenMscConfig) onOpenMscConfig();
+            return;
+          }
           const list = resData?.analysis?.items || resData?.items || [];
           if (list.length > 0) {
             const chosen = list[0];

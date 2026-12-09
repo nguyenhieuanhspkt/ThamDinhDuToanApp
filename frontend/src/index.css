@@ -1,19 +1,72 @@
 @import "tailwindcss";
 
+:root {
+  --font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "Consolas", ui-monospace, monospace;
+
+  /* Core Desktop Productivity Palette (20% emphasis / 80% calm) */
+  --surface-canvas: #f8fafc;
+  --surface-card: #ffffff;
+  --surface-header: #0f172a;
+  --surface-statusbar: #f1f5f9;
+  --border-subtle: rgba(15, 23, 42, 0.08);
+  --border-header: rgba(255, 255, 255, 0.08);
+  --accent-primary: #2563eb;
+  --accent-teal: #0d9488;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    background-color: var(--surface-canvas);
+    color: #0f172a;
+  }
+
+  /* Tự động canh thẳng hàng mọi cột số liệu, đơn giá, phần trăm trong bảng thẩm định */
+  table td,
+  table th {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
 @layer utilities {
-  /* Custom scrollbar styling */
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .sticky-left-shadow {
+    box-shadow: 4px 0 8px -4px rgba(15, 23, 42, 0.08);
+  }
+
+  .sticky-right-shadow {
+    box-shadow: -4px 0 8px -4px rgba(15, 23, 42, 0.08);
+  }
+
+  /* Windows 11 style subtle overlay scrollbar */
   ::-webkit-scrollbar {
-    width: 6px;
-    height: 6px;
+    width: 8px;
+    height: 8px;
   }
+
   ::-webkit-scrollbar-track {
-    background: #f1f5f9;
+    background: transparent;
   }
+
   ::-webkit-scrollbar-thumb {
-    background: #cbd5e1;
-    border-radius: 4px;
+    background: rgba(100, 116, 139, 0.28);
+    border-radius: 9999px;
+    border: 2px solid transparent;
+    background-clip: content-box;
   }
+
   ::-webkit-scrollbar-thumb:hover {
-    background: #94a3b8;
+    background: rgba(100, 116, 139, 0.5);
+    border: 2px solid transparent;
+    background-clip: content-box;
   }
 }

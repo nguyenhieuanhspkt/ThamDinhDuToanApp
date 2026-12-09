@@ -33,6 +33,9 @@ class MscService:
                 tu_khoa_tra_cuu=keyword,
                 danh_sach_ket_qua=[],
                 summary_text=raw_res.get("message", "Tra cứu e-GP không thành công"),
+                need_login=bool(raw_res.get("need_login")),
+                auth_expired=bool(raw_res.get("auth_expired")),
+                error_message=raw_res.get("message", ""),
             )
 
         # 2. Phân tích đối chiếu
@@ -50,7 +53,7 @@ class MscService:
             page_size=page_size,
             selected_index=0 if items_list else None,
             total_elements=comp.get("total", len(items_list)),
-            nguon="Mạng Đấu thầu Quốc gia (muasamcong.mpi.gov.vn)",
+            nguon="Mạng Đấu thầu Quốc gia (muasamcong.mof.gov.vn)",
             don_gia_trinh=float(item_dict.get("don_gia_trinh") or 0.0),
             don_gia_tham_chieu=float(pre_tax_min or 0.0),
             don_gia_truoc_thue=float(pre_tax_min or 0.0),
@@ -59,4 +62,5 @@ class MscService:
             chenh_lech_so_tien=float(comp.get("diff_amt") or 0.0),
             chenh_lech_phan_tram=float(comp.get("diff_pct") or 0.0),
             danh_sach_ket_qua=items_list,
+            summary_text=comp.get("summary_text", ""),
         )
