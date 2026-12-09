@@ -15,8 +15,9 @@ import re
 import shutil
 from flask import Blueprint, jsonify, request, send_file
 
-from models import DossierItem
+from models import DossierItem, MscEvidence
 from services import ErpService, ImisService, MscService, QuoteService
+from services import coarena_msc_service
 from storage import default_repo, read_json_safe, write_json_atomic
 import imis_core
 import msc_matcher
@@ -490,12 +491,217 @@ def api_msc_search():
             "analysis": ev_dict,
         }), 401
 
-    # Tự động lưu chứng cứ vào file nếu có item_id
+    # Tự động lưu chứng cứ vào file nếu có item_id và không bị tắt cờ save_evidence
     item_id = item.get("id")
-    if item_id:
+    if item_id and req.get("save_evidence", True):
         default_repo.save_item_evidence(item_id, "muasamcong", evidence)
 
     return jsonify({"success": True, "analysis": ev_dict})
+
+
+@pillar_bp.route("/api/msc/ai-status", methods=["GET"])
+def api_msc_ai_status():
+    """Kiểm tra trạng thái kết nối API Key CoArena (đọc từ file Word cấu hình)."""
+    return jsonify(coarena_msc_service.get_coarena_status())
+
+
+@pillar_bp.route("/api/msc/ai-extract-keyword", methods=["POST"])
+def api_msc_ai_extract_keyword():
+    """
+    AI CoArena Lần 1: Tách từ khóa đặc thù cho 1 vật tư từ tên gọi, quy cách, ĐVT.
+    Có kiểm soát từng mục (không chạy hàng loạt).
+    """
+    req = request.get_json() or {}
+    item = req.get("item") or {}
+    item_id = req.get("item_id") or item.get("id")
+    model = req.get("model")
+
+    # Nếu chỉ truyền item_id thì nạp thông tin vật tư từ hồ sơ hiện tại
+    if item_id and not item.get("ten_vt"):
+        dossier = default_repo.load_dossier()
+        found = dossier.get_item(int(item_id))
+        if found:
+            item = found.to_dict()
+
+    res = coarena_msc_service.extract_msc_keyword(item, model=model)
+    if not res.get("success"):
+        return jsonify(res), 400
+
+    # Lưu từ khóa tách được và metadata AI vào đúng 1 vật tư trong dossier
+    if item_id:
+        try:
+            dossier = default_repo.load_dossier()
+            target = dossier.get_item(int(item_id))
+            if target:
+                target.search_keyword = res.get("primary_keyword", "")
+                target.extra_fields["ai_msc_keyword_meta"] = {
+                    "primary_keyword": res.get("primary_keyword", ""),
+                    "alternative_keywords": res.get("alternative_keywords", []),
+                    "detected_brand": res.get("detected_brand", ""),
+                    "detected_model": res.get("detected_model", ""),
+                    "unit_note": res.get("unit_note", ""),
+                    "reasoning": res.get("reasoning", ""),
+                    "model_used": res.get("model_used", ""),
+                    "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                }
+                default_repo.save_dossier(dossier)
+        except Exception as ex:
+            print(f"[MSC AI Keyword] Lưu metadata lỗi: {ex}")
+
+    return jsonify(res)
+
+
+@pillar_bp.route("/api/msc/ai-select-best", methods=["POST"])
+def api_msc_ai_select_best():
+    """
+    AI CoArena Lần 2: Phân tích danh sách kết quả Mua Sắm Công vừa tra được cho 1 vật tư
+    và đề xuất lựa chọn tối ưu kèm giải thích kỹ thuật & kiểm tra ĐVT.
+    """
+    req = request.get_json() or {}
+    item = req.get("item") or {}
+    item_id = req.get("item_id") or item.get("id")
+    candidates = req.get("candidates") or req.get("items") or []
+    keyword_used = (req.get("keyword") or "").strip()
+    model = req.get("model")
+
+    if item_id and not item.get("ten_vt"):
+        dossier = default_repo.load_dossier()
+        found = dossier.get_item(int(item_id))
+        if found:
+            item = found.to_dict()
+
+    res = coarena_msc_service.select_best_msc_match(
+        item=item,
+        candidates=candidates,
+        keyword_used=keyword_used,
+        model=model,
+    )
+    if not res.get("success"):
+        return jsonify(res), 400
+
+    return jsonify(res)
+
+
+@pillar_bp.route("/api/msc/apply-decision", methods=["POST"])
+def api_msc_apply_decision():
+    """
+    Lưu quyết định do người dùng xác nhận cho 1 vật tư từ kết quả Mua Sắm Công:
+    - mode = 'APPLY_MSC': Áp dụng đơn giá trước thuế của bản ghi MSC đã chọn.
+    - mode = 'KEEP_PROPOSED': Giữ nguyên đơn giá trình (kết quả MSC không tương đồng).
+    """
+    req = request.get_json() or {}
+    item_id = req.get("item_id")
+    if not item_id:
+        return jsonify({"success": False, "message": "Thiếu item_id"}), 400
+
+    mode = str(req.get("mode") or "APPLY_MSC").upper()
+    keyword_used = (req.get("keyword") or "").strip()
+    selected_record = req.get("selected_record")
+    selected_index = req.get("selected_index")
+    candidates = req.get("candidates") or []
+    summary_text = (req.get("summary_text") or "").strip()
+    ai_selection = req.get("ai_selection") or None
+
+    dossier = default_repo.load_dossier()
+    target = dossier.get_item(int(item_id))
+    if not target:
+        return jsonify({"success": False, "message": f"Không tìm thấy vật tư id={item_id}"}), 404
+
+    dg_trinh = float(target.don_gia_trinh or 0.0)
+    sl = float(target.so_luong or 1.0)
+
+    if mode == "APPLY_MSC" and isinstance(selected_record, dict):
+        raw_egp = float(selected_record.get("don_gia_goc_egp") or 0.0)
+        pre_tax = float(
+            selected_record.get("don_gia_truoc_thue")
+            or selected_record.get("don_gia")
+            or (round(raw_egp / 1.08) if raw_egp > 0 else 0.0)
+        )
+        if pre_tax <= 0:
+            return jsonify({"success": False, "message": "Bản ghi Mua Sắm Công được chọn không có đơn giá hợp lệ"}), 400
+
+        ma_tbmt = selected_record.get("ma_tbmt") or ""
+        ngay_trung = selected_record.get("ngay_trung") or ""
+        target.don_gia_thong_nhat = pre_tax
+        target.thanh_tien_thong_nhat = round(sl * pre_tax)
+        target.gia_tri_giam = round(max(0.0, (dg_trinh - pre_tax) * sl))
+        target.co_so_thong_nhat = f"Cơ sở 4: Mua Sắm Công e-GP ({ma_tbmt or 'muasamcong.mof.gov.vn'})"
+        final_note = summary_text or (
+            f"Áp dụng đơn giá trúng thầu Mua Sắm Công quy đổi trước thuế VAT 8%: {pre_tax:,.0f} đ "
+            f"(giá gốc e-GP: {raw_egp:,.0f} đ, TBMT: {ma_tbmt}, ngày {ngay_trung})."
+        )
+        target.y_kien_tham_dinh = final_note
+        target.danh_gia_ttd = final_note
+        if keyword_used:
+            target.search_keyword = keyword_used
+
+        diff_amt = dg_trinh - pre_tax
+        diff_pct = (diff_amt / pre_tax * 100.0) if pre_tax > 0 else 0.0
+
+        evidence = MscEvidence(
+            item_id=int(item_id),
+            tu_khoa_tra_cuu=keyword_used or target.search_keyword,
+            thoi_gian_tra_cuu=datetime.now().strftime("%H:%M ngày %d/%m/%Y"),
+            nguon="Mạng Đấu thầu Quốc gia (muasamcong.mof.gov.vn)",
+            don_gia_trinh=dg_trinh,
+            don_gia_tham_chieu=pre_tax,
+            don_gia_truoc_thue=pre_tax,
+            don_gia_goc_egp=raw_egp,
+            chenh_lech_so_tien=diff_amt,
+            chenh_lech_phan_tram=diff_pct,
+            danh_sach_ket_qua=candidates,
+            total_elements=len(candidates),
+            selected_index=selected_index,
+            selected_record=selected_record,
+            is_deselected=False,
+            summary_text=final_note,
+            ai_selection=ai_selection,
+            decision_mode="APPLY_MSC",
+        )
+    else:
+        target.don_gia_thong_nhat = dg_trinh
+        target.thanh_tien_thong_nhat = round(sl * dg_trinh)
+        target.gia_tri_giam = 0.0
+        target.co_so_thong_nhat = "Giữ theo Đơn giá trình (Đã đối chiếu Mua Sắm Công)"
+        final_note = summary_text or (
+            f"Đã tra cứu Cổng Mua Sắm Công theo từ khóa '{keyword_used}'; các kết quả không tương đồng quy cách/chủng loại, thống nhất giữ đơn giá trình {dg_trinh:,.0f} đ."
+        )
+        target.y_kien_tham_dinh = final_note
+        target.danh_gia_ttd = final_note
+        if keyword_used:
+            target.search_keyword = keyword_used
+
+        evidence = MscEvidence(
+            item_id=int(item_id),
+            tu_khoa_tra_cuu=keyword_used or target.search_keyword,
+            thoi_gian_tra_cuu=datetime.now().strftime("%H:%M ngày %d/%m/%Y"),
+            nguon="Mạng Đấu thầu Quốc gia (muasamcong.mof.gov.vn)",
+            don_gia_trinh=dg_trinh,
+            don_gia_tham_chieu=0.0,
+            don_gia_truoc_thue=None,
+            don_gia_goc_egp=None,
+            danh_sach_ket_qua=candidates,
+            total_elements=len(candidates),
+            selected_index=None,
+            selected_record=None,
+            is_deselected=True,
+            summary_text=final_note,
+            ai_selection=ai_selection,
+            decision_mode="KEEP_PROPOSED",
+        )
+
+    target.extra_fields["msc_decision_mode"] = mode
+    target.extra_fields["msc_updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    dossier.recalculate_totals()
+    default_repo.save_dossier(dossier)
+    default_repo.save_item_evidence(int(item_id), "muasamcong", evidence)
+
+    return jsonify({
+        "success": True,
+        "item": target.to_dict(),
+        "evidence": evidence.to_dict(),
+        "message": "Đã lưu kết quả thẩm định Mua Sắm Công cho vật tư!",
+    })
 
 
 @pillar_bp.route("/api/search-item-sources", methods=["POST"])

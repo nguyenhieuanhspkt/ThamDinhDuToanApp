@@ -1,40 +1,35 @@
 import React, { useState, useRef, useEffect } from "react";
 import {
-  Layers,
-  Table2,
-  Search,
+  Globe,
   FolderOpen,
   Bookmark,
   Save,
   Download,
   Upload,
   FileSpreadsheet,
-  ShieldAlert,
   ChevronDown,
   FileText,
+  Sparkles,
 } from "lucide-react";
 import { useToast } from "./ui/Toast";
 
-const VIEW_TABS = [
-  { id: "quotes", label: "1. Báo Giá Gốc", icon: Layers },
-  { id: "grid", label: "2. Ma Trận Dự Toán", icon: Table2 },
-  { id: "inspector", label: "3. Duyệt Chi Tiết", icon: Search },
-  { id: "reduced-audit", label: "4. Đối Soát Giảm", icon: ShieldAlert },
-];
-
 export default function HeaderNav({
-  activeView,
-  setActiveView,
   dossierName,
   onOpenProjects,
   onSaveAs,
   onSaveProject,
   onUploadExcel,
+  mscStatus,
+  aiStatus,
+  onOpenMscConfig,
 }) {
   const toast = useToast();
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [exportingExec, setExportingExec] = useState(false);
   const exportMenuRef = useRef(null);
+
+  const isMscOk = Boolean(mscStatus?.active);
+  const isAiOk = Boolean(aiStatus?.ready);
 
   useEffect(() => {
     const handleClickOutside = (e) => {
@@ -69,18 +64,21 @@ export default function HeaderNav({
 
   return (
     <header className="h-11 bg-[#0f172a] text-slate-100 px-3.5 shrink-0 border-b border-slate-800 z-30 flex items-center justify-between gap-3 select-none">
-      {/* Vùng 1 (Trái): Brand + Breadcrumb Hồ sơ */}
+      {/* Trái: Brand riêng cho nhánh Tra cứu Mua Sắm Công + Hồ sơ */}
       <div className="flex items-center gap-2.5 min-w-0 shrink">
         <div className="flex items-center gap-2 shrink-0">
-          <div className="w-7 h-7 rounded-md bg-blue-500/15 border border-blue-400/25 flex items-center justify-center font-black text-blue-300 text-[11px] tracking-wider">
-            EVN
+          <div className="w-7 h-7 rounded-md bg-[#0F6CBD] flex items-center justify-center text-white shadow-xs">
+            <Globe className="w-4 h-4" />
           </div>
-          <div className="hidden xl:block leading-tight">
-            <div className="text-[12px] font-bold tracking-tight text-white">
-              Thẩm Định Dự Toán
+          <div className="leading-tight">
+            <div className="text-[12px] font-bold tracking-tight text-white flex items-center gap-1.5">
+              <span>Tra Cứu Mua Sắm Công (e-GP)</span>
+              <span className="hidden md:inline px-1.5 py-0 rounded bg-blue-500/20 text-blue-300 border border-blue-400/30 text-[9.5px] font-semibold">
+                Có kiểm soát · CoArena AI
+              </span>
             </div>
-            <div className="text-[10px] text-slate-400 font-medium">
-              NMNĐ Vĩnh Tân 4
+            <div className="text-[10px] text-slate-400 font-medium hidden sm:block">
+              Chỉ tra cứu cơ sở Mua sắm công từng vật tư
             </div>
           </div>
         </div>
@@ -90,7 +88,7 @@ export default function HeaderNav({
         <button
           type="button"
           onClick={onOpenProjects}
-          className="flex items-center gap-1.5 px-2 py-1 rounded-md hover:bg-slate-800/80 transition min-w-0 max-w-[220px] lg:max-w-[280px] cursor-pointer group"
+          className="flex items-center gap-1.5 px-2 py-1 rounded-md hover:bg-slate-800/80 transition min-w-0 max-w-[220px] lg:max-w-[300px] cursor-pointer group"
           title={`Hồ sơ đang mở: ${dossierName || "Chưa đặt tên"} — Bấm để đổi dự án`}
         >
           <FolderOpen className="w-3.5 h-3.5 text-slate-400 group-hover:text-blue-400 shrink-0 transition" />
@@ -100,36 +98,36 @@ export default function HeaderNav({
         </button>
       </div>
 
-      {/* Vùng 2 (Giữa): Segmented View Switcher 4 phân hệ */}
-      <nav
-        aria-label="Chuyển màn hình làm việc"
-        className="flex items-center gap-0.5 bg-slate-900/90 p-0.5 rounded-lg border border-slate-800 shrink-0"
-      >
-        {VIEW_TABS.map((tab) => {
-          const Icon = tab.icon;
-          const isActive = activeView === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setActiveView(tab.id)}
-              className={`h-7 px-2.5 rounded-md text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer ${
-                isActive
-                  ? tab.id === "reduced-audit"
-                    ? "bg-amber-500/20 text-amber-200 border border-amber-500/35 shadow-xs"
-                    : "bg-blue-600 text-white shadow-xs"
-                  : "text-slate-400 hover:text-slate-100 hover:bg-slate-800/70"
-              }`}
-            >
-              <Icon className="w-3.5 h-3.5 shrink-0" />
-              <span className="whitespace-nowrap">{tab.label}</span>
-            </button>
-          );
-        })}
-      </nav>
-
-      {/* Vùng 3 (Phải): Thao tác Hồ sơ & Excel gọn sạch */}
+      {/* Phải: Trạng thái nhanh CoArena + MSC WebView + Thao tác Hồ sơ & Excel */}
       <div className="flex items-center gap-1.5 shrink-0 text-xs">
+        <span
+          className={`hidden xl:inline-flex h-7 px-2.5 rounded-md border items-center gap-1.5 text-[11px] font-medium ${
+            isAiOk
+              ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+              : "bg-rose-500/15 border-rose-500/30 text-rose-300"
+          }`}
+          title={aiStatus?.message || "Trạng thái AI CoArena"}
+        >
+          <Sparkles className="w-3 h-3" />
+          <span>{isAiOk ? `CoArena: Sẵn sàng` : "CoArena: Thiếu key"}</span>
+        </span>
+
+        <button
+          type="button"
+          onClick={onOpenMscConfig}
+          className={`h-7 px-2.5 rounded-md border flex items-center gap-1.5 text-[11px] font-semibold transition cursor-pointer ${
+            isMscOk
+              ? "bg-slate-800 hover:bg-slate-700 border-slate-700 text-emerald-300"
+              : "bg-rose-500/20 hover:bg-rose-500/30 border-rose-500/40 text-rose-200"
+          }`}
+          title={mscStatus?.message || "Cấu hình Bearer / Đăng nhập WebView Mua Sắm Công"}
+        >
+          <span className={`w-1.5 h-1.5 rounded-full ${isMscOk ? "bg-emerald-400" : "bg-rose-400"}`} />
+          <span>{isMscOk ? `e-GP: ${mscStatus?.username || "200 OK"}` : "Đăng nhập e-GP"}</span>
+        </button>
+
+        <span className="h-4 w-px bg-slate-800 mx-0.5" />
+
         <button
           type="button"
           onClick={onSaveAs}
@@ -150,8 +148,6 @@ export default function HeaderNav({
           <span>Lưu</span>
         </button>
 
-        <span className="h-4 w-px bg-slate-800 mx-0.5" />
-
         <button
           type="button"
           onClick={onUploadExcel}
@@ -162,14 +158,12 @@ export default function HeaderNav({
           <span>Nạp Excel</span>
         </button>
 
-        {/* Dropdown Xuất Báo Cáo & Tải Mẫu (thay cho 3 nút rời & bỏ nút trùng lặp) */}
         <div className="relative" ref={exportMenuRef}>
           <button
             type="button"
             onClick={() => setExportMenuOpen((prev) => !prev)}
             disabled={exportingExec}
-            className="h-7 px-2.5 rounded-md bg-blue-600 hover:bg-blue-500 text-white font-semibold flex items-center gap-1.5 shadow-xs transition cursor-pointer disabled:opacity-60"
-            title="Xuất bảng thẩm định, báo cáo trình Lãnh đạo hoặc tải mẫu Excel"
+            className="h-7 px-2.5 rounded-md bg-[#0F6CBD] hover:bg-[#115EA3] text-white font-semibold flex items-center gap-1.5 shadow-xs transition cursor-pointer disabled:opacity-60"
           >
             <FileSpreadsheet className="w-3.5 h-3.5" />
             <span>{exportingExec ? "Đang xuất..." : "Xuất Excel"}</span>
@@ -198,7 +192,7 @@ export default function HeaderNav({
                 <FileText className="w-4 h-4 text-blue-400 shrink-0" />
                 <div>
                   <div className="font-semibold">Bản Trình Lãnh Đạo</div>
-                  <div className="text-[10px] text-slate-400">Báo cáo tổng hợp 4 sheet & đối soát giảm</div>
+                  <div className="text-[10px] text-slate-400">Báo cáo tổng hợp & đối soát giảm</div>
                 </div>
               </button>
 
